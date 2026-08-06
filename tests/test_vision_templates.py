@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from chessml.vision.board import BoardRegion
-from chessml.vision.templates import PieceTemplates, to_gray
+from chessml.vision.templates import PieceTemplates, detect_flipped, to_gray
 
 SQUARE_PX = 40
 
@@ -106,6 +106,31 @@ def test_classifies_an_unseen_position_correctly(templates, region):
 def test_classify_before_calibration_raises():
     with pytest.raises(RuntimeError):
         PieceTemplates().classify(np.zeros((320, 320)), BoardRegion(0, 0, 320), 0, 0)
+
+
+def test_detects_board_orientation_from_army_brightness(region):
+    startpos = _render_board(chess.Board())
+
+    assert detect_flipped(startpos, region) is False
+    # A board seen from Black's side is the same image rotated 180 degrees.
+    assert detect_flipped(np.rot90(startpos, 2).copy(), region) is True
+
+
+def test_calibrates_and_classifies_on_a_flipped_board(region):
+    """Playing as Black: the screen shows the board rotated 180 degrees and
+    the region carries flipped=True. Calibration and classification must
+    agree on the mapping end to end."""
+    flipped_img = np.rot90(_render_board(chess.Board()), 2).copy()
+    flipped_region = BoardRegion(region.left, region.top, region.size, flipped=True)
+    templates = PieceTemplates.capture_from_startpos(flipped_img, flipped_region)
+
+    board = chess.Board()
+    board.push_san("e4")  # white's pawn now on e4, seen from black's side
+    gray = to_gray(np.rot90(_render_board(board), 2).copy())
+
+    assert templates.classify(gray, flipped_region, 4, 3) == "P"  # e4
+    assert templates.classify(gray, flipped_region, 4, 1) is None  # e2
+    assert templates.classify(gray, flipped_region, 3, 7) == "q"  # d8
 
 
 def test_highlighted_squares_still_classify(templates, region):

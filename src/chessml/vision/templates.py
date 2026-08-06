@@ -62,6 +62,38 @@ def _parity(file: int, rank: int) -> int:
     return (file + rank) % 2
 
 
+def detect_flipped(rgb: np.ndarray, region: BoardRegion) -> bool:
+    """True if the board is shown from Black's point of view.
+
+    At the starting position the bottom two rows of the screen region hold
+    the viewer's own army, and in essentially every piece set the white
+    army is brighter than the black one. Compare the signed brightness of
+    the two armies' glyphs (piece crop minus same-coloured empty square,
+    sampled from the always-empty middle rows) and the darker bottom army
+    means the viewer -- and therefore this bot -- is playing Black.
+    """
+    gray = to_gray(rgb)
+    base = BoardRegion(region.left, region.top, region.size, flipped=False)
+
+    empty_acc: dict[int, list[np.ndarray]] = {0: [], 1: []}
+    for row in range(2, 6):  # middle rows: empty at the start position
+        for col in range(8):
+            file, rank = col, 7 - row
+            empty_acc[_parity(file, rank)].append(_crop_square(gray, base, file, rank))
+    empties = {parity: np.mean(crops, axis=0) for parity, crops in empty_acc.items()}
+
+    def army_brightness(rows: list[int]) -> float:
+        values = []
+        for row in rows:
+            for col in range(8):
+                file, rank = col, 7 - row
+                crop = _crop_square(gray, base, file, rank)
+                values.append(float((crop - empties[_parity(file, rank)]).mean()))
+        return float(np.mean(values))
+
+    return army_brightness([6, 7]) < army_brightness([0, 1])
+
+
 @dataclass
 class PieceTemplates:
     # symbol -> square parity -> centred glyph (parity key absent where the

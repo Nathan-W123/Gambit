@@ -156,12 +156,18 @@ How it works, and what it can and can't know from pixels alone, is in
 
 ```bash
 pip install -e ".[vision]"
-python -m chessml.bot.screen checkpoints/latest.pt --colour white
+python -m chessml.bot.screen checkpoints/latest.pt
 ```
 
 Start a fresh game with the board fully visible, then run the command -- it
 locates the board, calibrates piece templates against the starting
-position, and plays from there.
+position, and plays from there. Which side it plays is read off the board
+itself: the bottom army is the bot's, and the darker bottom army means
+Black (pass `--colour white|black` to override if a piece set fools it).
+Playing Black and losing the calibration race to a fast opponent is fine
+too -- if White's first move is already on the board, the bot recognises
+the position as one legal ply past the start, adopts that move, and plays
+on from its own turn.
 
 ### When moves don't register
 

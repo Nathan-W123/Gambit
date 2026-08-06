@@ -7,15 +7,19 @@ don't expose an API: a local GUI, a non-Lichess site, or an OTB position
 mirrored on screen. See chessml/vision/ for how board location and piece
 recognition work; this module is just the play loop and the mouse.
 
-    python -m chessml.bot.screen checkpoints/latest.pt --colour white
+    python -m chessml.bot.screen checkpoints/latest.pt
 
 Start a fresh game with the board fully visible before running this --
-calibration needs to see the starting position once.
+calibration needs to see the starting position once. Which side the bot
+plays is read off the board itself (the bottom army is the bot's; darker
+bottom army means Black), and if the opponent moved before calibration
+finished, that head-start move is detected and caught up automatically.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import sys
 import time
 from pathlib import Path
@@ -25,8 +29,8 @@ import chess
 from ..engine import PolicyEngine
 from ..vision.board import BoardRegion, locate_board
 from ..vision.capture import ScreenCapture
-from ..vision.reader import ScreenBoardReader
-from ..vision.templates import PieceTemplates
+from ..vision.reader import ScreenBoardReader, board_placement, match_moves
+from ..vision.templates import PieceTemplates, detect_flipped
 
 
 class MouseController:
@@ -137,16 +141,17 @@ class MouseController:
 
 
 class ScreenBotRunner:
-    def __init__(self, engine: PolicyEngine, our_colour: chess.Color, temperature: float = 0.0, gesture: str = "click"):
+    def __init__(self, engine: PolicyEngine, our_colour: chess.Color | None = None, temperature: float = 0.0, gesture: str = "click"):
         self.engine = engine
-        self.our_colour = our_colour
+        self.our_colour = our_colour  # None = read it off the board orientation
         self.temperature = temperature
         self.gesture = gesture
 
     def calibrate(self) -> tuple[BoardRegion, ScreenBoardReader]:
         capture = ScreenCapture()
         print("locating board on screen...")
-        region = locate_board(capture.grab())
+        shot = capture.grab()  # one screenshot for locate + orient + templates
+        region = locate_board(shot)
         if region is None:
             raise RuntimeError(
                 "couldn't find an 8x8 board on screen -- make sure it's fully visible, "
@@ -154,15 +159,53 @@ class ScreenBotRunner:
             )
         print(f"found board at ({region.left}, {region.top}), {region.size}px")
 
+        flipped = detect_flipped(shot, region)
+        region = dataclasses.replace(region, flipped=flipped)
+        detected = chess.BLACK if flipped else chess.WHITE
+        if self.our_colour is None:
+            self.our_colour = detected
+            print(f"bottom army is {'black' if flipped else 'white'} -- playing as "
+                  f"{'black' if detected == chess.BLACK else 'white'}")
+        elif self.our_colour != detected:
+            print(
+                f"warning: board orientation suggests {'black' if detected == chess.BLACK else 'white'}, "
+                f"but --colour overrides it",
+                file=sys.stderr,
+            )
+
         print("capturing piece templates from the starting position...")
-        templates = PieceTemplates.capture_from_startpos(capture.grab(), region)
+        templates = PieceTemplates.capture_from_startpos(shot, region)
         return region, ScreenBoardReader(region=region, templates=templates, capture=capture)
+
+    def _catch_up(self, board: chess.Board, reader: ScreenBoardReader) -> None:
+        """If the opponent moved while we were calibrating, adopt that move.
+
+        Loading in as Black can lose the race with a fast opponent: by the
+        time templates exist, White's first move is already on the board.
+        The screen is then one legal ply from the start position -- find it
+        and push it, and it is simply our turn.
+        """
+        for _ in range(3):  # a lone read can catch a mid-drag frame; retry before failing
+            raw = reader.raw_board()
+            if raw == board_placement(board):
+                return
+            moves = match_moves(board, raw, max_plies=1)
+            if moves and board.turn != self.our_colour:
+                print(f"joined late -- opponent had already played {board.san(moves[0])}")
+                board.push(moves[0])
+                return
+            time.sleep(0.3)
+        raise RuntimeError(
+            "the board is not at the starting position (and not one opponent move "
+            "past it) -- start a fresh game and rerun"
+        )
 
     def run(self) -> None:
         region, reader = self.calibrate()
         mouse = MouseController(region)
         board = chess.Board()
         print(f"playing as {'white' if self.our_colour == chess.WHITE else 'black'} (ctrl-c to stop)")
+        self._catch_up(board, reader)
 
         while not board.is_game_over(claim_draw=True):
             if board.turn == self.our_colour:
@@ -216,7 +259,8 @@ class ScreenBotRunner:
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("checkpoint", type=Path)
-    p.add_argument("--colour", choices=["white", "black"], required=True)
+    p.add_argument("--colour", choices=["auto", "white", "black"], default="auto",
+                   help="auto reads the bot's side off the board orientation")
     p.add_argument("--gesture", choices=["click", "drag"], default="click",
                    help="how to enter moves; mismatches auto-fall-back to the other")
     p.add_argument("--temperature", type=float, default=0.0)
@@ -224,7 +268,7 @@ def main(argv=None) -> int:
     a = p.parse_args(argv)
 
     engine = PolicyEngine.from_checkpoint(a.checkpoint, device=a.device)
-    our_colour = chess.WHITE if a.colour == "white" else chess.BLACK
+    our_colour = {"auto": None, "white": chess.WHITE, "black": chess.BLACK}[a.colour]
     ScreenBotRunner(engine, our_colour, temperature=a.temperature, gesture=a.gesture).run()
     return 0
 
