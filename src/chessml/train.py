@@ -2,7 +2,11 @@
 
 Loss is cross-entropy on the policy plus MSE on the value, weighted. Device is
 picked at runtime (cuda / xpu / cpu) so the same script runs on a rented GPU and
-on this laptop without edits.
+on a laptop without edits.
+
+Long CPU runs are the normal case here, so it checkpoints on a step interval
+rather than only at epoch boundaries, and a ctrl-c saves before exiting. Resume
+with --resume.
 
     python -m chessml.train data/shards --epochs 2 --batch-size 512
 """
@@ -11,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import time
+import warnings
 from pathlib import Path
 
 import torch
@@ -31,18 +36,19 @@ def pick_device(preference: str = "auto") -> torch.device:
     return torch.device("cpu")
 
 
-def evaluate(model: ChessNet, loader: DataLoader, device: torch.device) -> dict:
+def evaluate(model: ChessNet, loader: DataLoader, device: torch.device, max_batches: int = 0) -> dict:
     model.eval()
     totals = {"policy": 0.0, "value": 0.0, "top1": 0.0, "n": 0}
-    with torch.no_grad():
-        for x, move, value in loader:
+    with torch.inference_mode():
+        for i, (x, move, value) in enumerate(loader):
+            if max_batches and i >= max_batches:
+                break
             x, move, value = x.to(device), move.to(device), value.to(device)
             logits, pred = model(x)
-            n = x.shape[0]
             totals["policy"] += F.cross_entropy(logits, move, reduction="sum").item()
             totals["value"] += F.mse_loss(pred, value, reduction="sum").item()
             totals["top1"] += (logits.argmax(1) == move).sum().item()
-            totals["n"] += n
+            totals["n"] += x.shape[0]
     n = max(totals["n"], 1)
     model.train()
     return {
@@ -54,18 +60,20 @@ def evaluate(model: ChessNet, loader: DataLoader, device: torch.device) -> dict:
 
 def train(args) -> None:
     device = pick_device(args.device)
-    print(f"device: {device}")
+    print(f"device: {device}", flush=True)
 
     dataset = ShardDataset(args.shard_dir)
     train_set, val_set = split_dataset(dataset, args.val_fraction)
-    print(f"positions: {len(dataset):,} ({len(train_set):,} train / {len(val_set):,} val)")
+    print(f"positions: {len(dataset):,} ({len(train_set):,} train / {len(val_set):,} val)", flush=True)
 
     common = dict(num_workers=args.workers, pin_memory=(device.type == "cuda"))
-    train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, drop_last=True, **common)
+    train_loader = DataLoader(
+        train_set, batch_size=args.batch_size, shuffle=True, drop_last=True, **common
+    )
     val_loader = DataLoader(val_set, batch_size=args.batch_size, **common)
 
     model = ChessNet(ModelConfig(blocks=args.blocks, channels=args.channels)).to(device)
-    print(f"parameters: {model.param_count():,}")
+    print(f"parameters: {model.param_count():,}", flush=True)
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     sched = torch.optim.lr_scheduler.OneCycleLR(
@@ -75,54 +83,104 @@ def train(args) -> None:
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    step = 0
-    for epoch in range(args.epochs):
-        t0 = time.time()
-        for x, move, value in train_loader:
-            x = x.to(device, non_blocking=True)
-            move = move.to(device, non_blocking=True)
-            value = value.to(device, non_blocking=True)
+    step, start_epoch = 0, 0
 
-            with torch.amp.autocast("cuda", enabled=use_amp):
-                logits, pred = model(x)
-                p_loss = F.cross_entropy(logits, move, label_smoothing=args.label_smoothing)
-                v_loss = F.mse_loss(pred, value)
-                loss = p_loss + args.value_weight * v_loss
+    if args.resume:
+        blob = torch.load(args.resume, map_location=device, weights_only=False)
+        model.load_state_dict(blob["state_dict"])
+        opt.load_state_dict(blob["optimizer"])
+        step, start_epoch = blob.get("step", 0), blob.get("epoch", 0)
 
-            opt.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()
-            scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
-            scaler.step(opt)
-            scaler.update()
-            sched.step()
-            step += 1
-
-            if step % args.log_every == 0:
-                rate = args.log_every * args.batch_size / (time.time() - t0)
-                print(
-                    f"epoch {epoch} step {step}  policy {p_loss.item():.3f}  "
-                    f"value {v_loss.item():.3f}  {rate:,.0f} pos/s"
-                )
-                t0 = time.time()
-
-        metrics = evaluate(model, val_loader, device)
+        # OneCycleLR fixes its horizon at construction, so restoring its state
+        # would pin the resumed run to the *old* total_steps and overrun the
+        # moment you extend --epochs. Fast-forwarding the freshly built
+        # schedule instead puts the LR at the right point of the new curve.
+        with warnings.catch_warnings():
+            # Fast-forwarding necessarily steps the schedule without stepping
+            # the optimizer; the usual ordering warning does not apply.
+            warnings.filterwarnings("ignore", message=r".*before `optimizer\.step\(\)`.*")
+            for _ in range(min(step, sched.total_steps - 1)):
+                sched.step()
         print(
-            f"[epoch {epoch}] val policy {metrics['policy_loss']:.3f}  "
-            f"value {metrics['value_loss']:.3f}  top1 {metrics['top1']:.1%}"
-        )
-        save_checkpoint(
-            args.out_dir / f"epoch_{epoch:02d}.pt", model, epoch=epoch, metrics=metrics
+            f"resumed from {args.resume} at epoch {start_epoch}, step {step} "
+            f"(lr {sched.get_last_lr()[0]:.2e})",
+            flush=True,
         )
 
-    save_checkpoint(args.out_dir / "latest.pt", model, epoch=args.epochs - 1)
-    print(f"saved {args.out_dir / 'latest.pt'}")
+    def checkpoint(name: str, epoch: int, **extra) -> None:
+        save_checkpoint(
+            args.out_dir / name,
+            model,
+            epoch=epoch,
+            step=step,
+            optimizer=opt.state_dict(),
+            **extra,
+        )
+
+    epoch = start_epoch
+    try:
+        for epoch in range(start_epoch, args.epochs):
+            t0, seen = time.time(), 0
+            for x, move, value in train_loader:
+                x = x.to(device, non_blocking=True)
+                move = move.to(device, non_blocking=True)
+                value = value.to(device, non_blocking=True)
+
+                with torch.amp.autocast("cuda", enabled=use_amp):
+                    logits, pred = model(x)
+                    p_loss = F.cross_entropy(logits, move, label_smoothing=args.label_smoothing)
+                    v_loss = F.mse_loss(pred, value)
+                    loss = p_loss + args.value_weight * v_loss
+
+                opt.zero_grad(set_to_none=True)
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
+                scaler.step(opt)
+                scaler.update()
+                sched.step()
+                step += 1
+                seen += x.shape[0]
+
+                if step % args.log_every == 0:
+                    rate = seen / (time.time() - t0)
+                    done = step / max(sched.total_steps, 1)
+                    print(
+                        f"epoch {epoch} step {step} ({done:.1%})  policy {p_loss.item():.3f}  "
+                        f"value {v_loss.item():.3f}  {rate:,.0f} pos/s",
+                        flush=True,
+                    )
+
+                if args.checkpoint_every and step % args.checkpoint_every == 0:
+                    quick = evaluate(model, val_loader, device, max_batches=8)
+                    checkpoint("latest.pt", epoch, metrics=quick)
+                    print(
+                        f"  checkpoint at step {step}: val top1 {quick['top1']:.1%}",
+                        flush=True,
+                    )
+
+            metrics = evaluate(model, val_loader, device)
+            print(
+                f"[epoch {epoch}] val policy {metrics['policy_loss']:.3f}  "
+                f"value {metrics['value_loss']:.3f}  top1 {metrics['top1']:.1%}",
+                flush=True,
+            )
+            checkpoint(f"epoch_{epoch:02d}.pt", epoch, metrics=metrics)
+            checkpoint("latest.pt", epoch, metrics=metrics)
+    except KeyboardInterrupt:
+        print("\ninterrupted -- saving before exit", flush=True)
+        checkpoint("latest.pt", epoch)
+
+    print(f"saved {args.out_dir / 'latest.pt'}", flush=True)
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     p.add_argument("shard_dir", type=Path)
     p.add_argument("--out-dir", type=Path, default=Path("checkpoints"))
+    p.add_argument("--resume", type=Path, default=None, help="checkpoint to continue from")
     p.add_argument("--device", default="auto", help="auto | cuda | xpu | cpu")
     p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--batch-size", type=int, default=512)
@@ -136,6 +194,7 @@ def main(argv=None) -> int:
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--val-fraction", type=float, default=0.02)
     p.add_argument("--log-every", type=int, default=100)
+    p.add_argument("--checkpoint-every", type=int, default=500, help="steps; 0 disables")
     train(p.parse_args(argv))
     return 0
 
