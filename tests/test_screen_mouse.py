@@ -71,8 +71,9 @@ def test_click_gesture_is_two_press_releases(fake):
 def test_drag_gesture_holds_the_button_across_the_move(fake):
     controller().play(chess.Move.from_uci("e2e4"), gesture="drag")
 
+    mid = ((E2[0] + E4[0]) // 2, (E2[1] + E4[1]) // 2)
     assert fake.events == [
-        ("move", *E2), ("down",), ("move", *E4), ("up",),
+        ("move", *E2), ("down",), ("move", *mid), ("move", *E4), ("up",),
         ("move", *PARK),
     ]
 

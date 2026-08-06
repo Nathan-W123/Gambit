@@ -124,7 +124,7 @@ class ScreenBoardReader:
         local = BoardRegion(left=0, top=0, size=self.region.size, flipped=self.region.flipped)
         return read_raw_board(rgb, local, self.templates)
 
-    def wait_for_moves(self, board: chess.Board, timeout_s: float = 3600, poll_s: float = 0.15, max_plies: int = 1, prefer: chess.Move | None = None, max_mismatches: int = 1) -> list[chess.Move]:
+    def wait_for_moves(self, board: chess.Board, timeout_s: float = 3600, poll_s: float = 0.08, max_plies: int = 1, prefer: chess.Move | None = None, max_mismatches: int = 1) -> list[chess.Move]:
         """Block until the screen shows the result of a legal move sequence
         (up to max_plies) from `board`, and return that sequence. Used both
         for the opponent's moves and to confirm our own gestures landed --

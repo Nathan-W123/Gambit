@@ -42,7 +42,7 @@ class MouseController:
     one, watches the board, and falls back to the other.
     """
 
-    def __init__(self, region: BoardRegion, click_delay_s: float = 0.08, settle_s: float = 0.3):
+    def __init__(self, region: BoardRegion, click_delay_s: float = 0.04, settle_s: float = 0.1):
         self.region = region
         self.click_delay_s = click_delay_s
         self.settle_s = settle_s
@@ -64,7 +64,7 @@ class MouseController:
         last = pyautogui.position()
         still_since = time.monotonic()
         while time.monotonic() < deadline:
-            time.sleep(0.05)
+            time.sleep(0.03)
             pos = pyautogui.position()
             if pos != last:
                 last = pos
@@ -84,31 +84,41 @@ class MouseController:
         if x >= screen_w:
             x = max(0, self.region.left - 60)
         y = min(self.region.top + self.region.size // 2, screen_h - 1)
-        pyautogui.moveTo(x, y, duration=0.05)
+        pyautogui.moveTo(x, y)
 
     def _click(self, x: int, y: int) -> None:
         """Explicit press-hold-release rather than pyautogui.click(): an
         instantaneous down/up pair is debounced as noise by some apps and
-        browsers, and a ~40ms hold matches a real human click.
+        browsers, and a ~30ms hold matches a real human click.
         """
         import pyautogui
 
-        pyautogui.moveTo(x, y, duration=0.05)
+        pyautogui.moveTo(x, y)
         pyautogui.mouseDown()
-        time.sleep(0.04)
+        time.sleep(0.03)
         pyautogui.mouseUp()
 
     def _drag(self, fx: int, fy: int, tx: int, ty: int) -> None:
+        """Teleporting drags rather than glided ones -- this is bullet, the
+        clock is running. The midpoint hop exists because drag recognition
+        wants at least one mousemove between press and release.
+        """
         import pyautogui
 
-        pyautogui.moveTo(fx, fy, duration=0.05)
+        pyautogui.moveTo(fx, fy)
         pyautogui.mouseDown()
-        time.sleep(0.06)  # let the UI register the grab before movement
-        pyautogui.moveTo(tx, ty, duration=0.15)
-        time.sleep(0.04)
+        time.sleep(0.04)  # let the UI register the grab before movement
+        pyautogui.moveTo((fx + tx) // 2, (fy + ty) // 2)
+        pyautogui.moveTo(tx, ty)
+        time.sleep(0.02)
         pyautogui.mouseUp()
 
     def play(self, move: chess.Move, gesture: str = "click") -> None:
+        import pyautogui
+
+        # pyautogui sleeps 0.1s after *every* call by default -- across
+        # move/down/up/park that is ~half a second of clock per move.
+        pyautogui.PAUSE = 0
         self._wait_for_idle_cursor()
         fx, fy = self.region.square_center(chess.square_file(move.from_square), chess.square_rank(move.from_square))
         tx, ty = self.region.square_center(chess.square_file(move.to_square), chess.square_rank(move.to_square))
