@@ -42,10 +42,16 @@ class MouseController:
         self.click_delay_s = click_delay_s
 
     def _click(self, x: int, y: int) -> None:
+        """Explicit press-hold-release rather than pyautogui.click(): an
+        instantaneous down/up pair is debounced as noise by some apps and
+        browsers, and a ~40ms hold matches a real human click.
+        """
         import pyautogui
 
         pyautogui.moveTo(x, y, duration=0.05)
-        pyautogui.click()
+        pyautogui.mouseDown()
+        time.sleep(0.04)
+        pyautogui.mouseUp()
 
     def play(self, move: chess.Move) -> None:
         fx, fy = self.region.square_center(chess.square_file(move.from_square), chess.square_rank(move.from_square))
