@@ -163,6 +163,25 @@ Start a fresh game with the board fully visible, then run the command -- it
 locates the board, calibrates piece templates against the starting
 position, and plays from there.
 
+### When moves don't register
+
+The cursor gliding to the right squares while the board ignores it is an
+input-delivery problem, and the causes are layered:
+
+- **Site move-method setting.** Board sites let users restrict moves to
+  click-click or drag-only; the wrong gesture lands and does nothing. The
+  bot watches the board after each gesture and automatically retries with
+  the other one (start with `--gesture drag` to try drag first).
+- **Elevation mismatch.** Windows silently drops synthetic clicks into a
+  window running as Administrator (while still moving the cursor) unless
+  the sender is elevated too. Run the board app non-elevated, or the bot
+  from an admin terminal.
+- **Blocked input.** `python tools/click_probe.py` opens a window that
+  clicks itself and counts what arrives, isolating the input path from any
+  site: 3/3 means input works and the problem is the board site; 0/3 means
+  something machine-wide (antivirus input protection, remote-desktop
+  policy) is eating synthetic input.
+
 **Known limits:** under-promotion needs a manual click (only queen
 promotion is automated, since promotion-picker popups are site-specific and
 outside the calibrated board grid); calibration must happen at the starting

@@ -30,11 +30,12 @@ from ..vision.templates import PieceTemplates
 
 
 class MouseController:
-    """Executes a chess move as two clicks: source square, then destination.
+    """Executes a chess move as either two clicks or a drag.
 
-    Click-to-move is the universal fallback input method even on sites whose
-    default is drag (Lichess, chess.com, chess24 all accept it), so it's
-    used here instead of a click-and-drag gesture.
+    Both gestures exist because board UIs disagree: click-to-move is the
+    common fallback, but sites let users set the move method to drag-only,
+    in which case two clicks land and do exactly nothing. The runner tries
+    one, watches the board, and falls back to the other.
     """
 
     def __init__(self, region: BoardRegion, click_delay_s: float = 0.08):
@@ -53,12 +54,25 @@ class MouseController:
         time.sleep(0.04)
         pyautogui.mouseUp()
 
-    def play(self, move: chess.Move) -> None:
+    def _drag(self, fx: int, fy: int, tx: int, ty: int) -> None:
+        import pyautogui
+
+        pyautogui.moveTo(fx, fy, duration=0.05)
+        pyautogui.mouseDown()
+        time.sleep(0.06)  # let the UI register the grab before movement
+        pyautogui.moveTo(tx, ty, duration=0.15)
+        time.sleep(0.04)
+        pyautogui.mouseUp()
+
+    def play(self, move: chess.Move, gesture: str = "click") -> None:
         fx, fy = self.region.square_center(chess.square_file(move.from_square), chess.square_rank(move.from_square))
         tx, ty = self.region.square_center(chess.square_file(move.to_square), chess.square_rank(move.to_square))
-        self._click(fx, fy)
-        time.sleep(self.click_delay_s)
-        self._click(tx, ty)
+        if gesture == "drag":
+            self._drag(fx, fy, tx, ty)
+        else:
+            self._click(fx, fy)
+            time.sleep(self.click_delay_s)
+            self._click(tx, ty)
         if move.promotion:
             time.sleep(self.click_delay_s)
             self._pick_promotion(move.promotion, tx, ty)
@@ -81,10 +95,11 @@ class MouseController:
 
 
 class ScreenBotRunner:
-    def __init__(self, engine: PolicyEngine, our_colour: chess.Color, temperature: float = 0.0):
+    def __init__(self, engine: PolicyEngine, our_colour: chess.Color, temperature: float = 0.0, gesture: str = "click"):
         self.engine = engine
         self.our_colour = our_colour
         self.temperature = temperature
+        self.gesture = gesture
 
     def calibrate(self) -> tuple[BoardRegion, ScreenBoardReader]:
         capture = ScreenCapture()
@@ -111,8 +126,28 @@ class ScreenBotRunner:
             if board.turn == self.our_colour:
                 choice = self.engine.choose(board, temperature=self.temperature)
                 print(f"ply {len(board.move_stack)}: {board.san(choice.move)} (p={choice.confidence:.2f})")
-                mouse.play(choice.move)
-                confirmed = reader.wait_for_move(board, timeout_s=5)
+                mouse.play(choice.move, self.gesture)
+                try:
+                    confirmed = reader.wait_for_move(board, timeout_s=5)
+                except TimeoutError:
+                    # The gesture landed but the board never changed --
+                    # usually the site's move-method setting only accepts
+                    # the other gesture. Retry once the other way, and if
+                    # that works make it the default for the rest of the
+                    # game.
+                    other = "drag" if self.gesture == "click" else "click"
+                    print(f"move didn't register via {self.gesture} -- retrying via {other}", file=sys.stderr)
+                    mouse.play(choice.move, other)
+                    try:
+                        confirmed = reader.wait_for_move(board, timeout_s=5)
+                    except TimeoutError:
+                        raise TimeoutError(
+                            "the move registered via neither click nor drag. Either the "
+                            "square coordinates are off, or synthetic input is not reaching "
+                            "the app at all -- run `python tools/click_probe.py` to tell "
+                            "which (see README, 'When moves don't register')."
+                        ) from None
+                    self.gesture = other
                 if confirmed != choice.move:
                     print(
                         f"warning: screen shows {board.san(confirmed)}, not the requested move -- "
@@ -133,13 +168,15 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("checkpoint", type=Path)
     p.add_argument("--colour", choices=["white", "black"], required=True)
+    p.add_argument("--gesture", choices=["click", "drag"], default="click",
+                   help="how to enter moves; mismatches auto-fall-back to the other")
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--device", default="cpu")
     a = p.parse_args(argv)
 
     engine = PolicyEngine.from_checkpoint(a.checkpoint, device=a.device)
     our_colour = chess.WHITE if a.colour == "white" else chess.BLACK
-    ScreenBotRunner(engine, our_colour, temperature=a.temperature).run()
+    ScreenBotRunner(engine, our_colour, temperature=a.temperature, gesture=a.gesture).run()
     return 0
 
 
