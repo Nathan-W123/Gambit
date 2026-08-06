@@ -53,6 +53,45 @@ legal move list and keeps the original move objects.
 **Illegal moves** are masked out before the softmax, not merely down-weighted,
 so even an untrained net cannot emit an illegal move.
 
+## Search
+
+`src/chessml/search.py` wraps the net in alpha-beta so it stops playing on
+pure instinct. Pass `--search` to either bot; without it they play the raw
+policy move as before.
+
+The design is shaped by one number: ~9ms per evaluation means a 1+1 bullet
+move affords roughly 70 sequential evaluations, four orders of magnitude
+less than a conventional engine gets. So the search buys depth by giving up
+width — the policy head orders moves and only the top few per ply are
+searched at all (`widths`, default 10/6/4/3/2) — and every frontier node's
+children are evaluated in a single batch, which on CPU costs a fraction of
+evaluating them one at a time. Batching is what makes it affordable at all:
+2.5ms per position amortised, against 9ms singly.
+
+Measured with the 6×128 checkpoint on this machine, from the position after
+1.e4 e5 2.Bc4 Nf6 3.Nf3 Nc6:
+
+| budget | depth | nodes | evaluations |
+| -----: | ----: | ----: | ----------: |
+|  200ms |     1 |     1 |          39 |
+|  400ms |     2 |    29 |         146 |
+|  600ms |     3 |    80 |         282 |
+| 1000ms |     3 |   136 |         426 |
+
+Depth 1 always completes regardless of budget, so there is always a
+searched move to play; deeper iterations are abandoned wholesale when time
+runs out, since a half-finished iteration has looked at only its first few
+moves. Constructing a `SearchEngine` warms the net first — cold, a single
+forward pass costs ~365ms against ~8ms warm, and that would land on the
+first move of a game.
+
+Deliberately absent: quiescence search. It is the standard cure for the
+horizon effect, but its cost cannot be justified against a 70-evaluation
+budget, and the value head scores positions rather than counting material,
+which softens the same problem. Worth revisiting after the ONNX/OpenVINO
+work below, since that changes the evaluation budget this is all built
+around.
+
 ## Measured on this machine
 
 Inference latency, Core Ultra 7 155H, CPU only (`python tools/bench.py`):
@@ -261,9 +300,6 @@ gap search is meant to close — a one-ply lookahead finds mate in one for free.
 
 ## Next
 
-- **Search on top of the policy.** The clearest win: the net picks human-like
-  candidate moves in 5 ms, leaving ~595 ms of a 1+1 budget completely unused.
-  Even shallow alpha-beta would fix the missed-mate class of error.
 - Opening book from the same ingest pass; bullet rewards instant book moves
 - A second net at a lower rating floor, for a bot that is fun rather than brutal
 - More data: one epoch over 5M is a first pass, not a converged model

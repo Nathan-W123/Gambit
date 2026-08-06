@@ -14,7 +14,7 @@ import chess
 import numpy as np
 import torch
 
-from .encoding import encode_position, legal_move_indices
+from .encoding import POLICY_SIZE, encode_position, legal_move_indices
 from .model import ChessNet, load_checkpoint
 
 
@@ -54,6 +54,27 @@ class PolicyEngine:
         x = torch.from_numpy(encode_position(board)).unsqueeze(0).to(self.device)
         logits, value = self.model(x)
         return logits[0].cpu().numpy(), float(value[0])
+
+    @torch.inference_mode()
+    def evaluate_batch(self, inputs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Forward pass over pre-encoded positions, shape (B, 18, 8, 8).
+
+        Search lives or dies on this: one pass over B positions costs far
+        less than B separate passes, and the network is in eval mode so
+        batchnorm uses running statistics -- positions in a batch cannot
+        influence each other's output.
+        """
+        if len(inputs) == 0:
+            return np.zeros((0, POLICY_SIZE), dtype=np.float32), np.zeros(0, dtype=np.float32)
+        x = torch.from_numpy(np.ascontiguousarray(inputs)).to(self.device)
+        logits, values = self.model(x)
+        return logits.cpu().numpy(), values.cpu().numpy()
+
+    def evaluate_many(self, boards: list[chess.Board]) -> tuple[np.ndarray, np.ndarray]:
+        """Batched `evaluate` over whole boards."""
+        if not boards:
+            return np.zeros((0, POLICY_SIZE), dtype=np.float32), np.zeros(0, dtype=np.float32)
+        return self.evaluate_batch(np.stack([encode_position(b) for b in boards]))
 
     def choose(self, board: chess.Board, temperature: float | None = None) -> MoveChoice:
         moves, indices = legal_move_indices(board)

@@ -27,6 +27,7 @@ from pathlib import Path
 import chess
 
 from ..engine import PolicyEngine
+from ..search import SearchEngine
 from ..vision.board import BoardRegion, locate_board
 from ..vision.capture import ScreenCapture
 from ..vision.reader import ScreenBoardReader, board_placement, match_moves
@@ -276,9 +277,15 @@ def main(argv=None) -> int:
                    help="how to enter moves; mismatches auto-fall-back to the other")
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--device", default="cpu")
+    p.add_argument("--search", action="store_true",
+                   help="look ahead with alpha-beta instead of playing the raw policy move")
+    p.add_argument("--think-ms", type=float, default=400.0,
+                   help="search time budget per move (with --search)")
     a = p.parse_args(argv)
 
     engine = PolicyEngine.from_checkpoint(a.checkpoint, device=a.device)
+    if a.search:
+        engine = SearchEngine(engine, default_budget_ms=a.think_ms)
     our_colour = {"auto": None, "white": chess.WHITE, "black": chess.BLACK}[a.colour]
     ScreenBotRunner(engine, our_colour, temperature=a.temperature, gesture=a.gesture).run()
     return 0

@@ -25,6 +25,7 @@ import chess
 import requests
 
 from ..engine import PolicyEngine, budget_ms
+from ..search import SearchEngine
 
 BASE_URL = "https://lichess.org"
 STANDARD_VARIANTS = {"standard", "fromPosition"}
@@ -163,7 +164,12 @@ class BotRunner:
                 increment = game_state["winc"] if our_colour == chess.WHITE else game_state["binc"]
                 allowance = budget_ms(remaining, increment, ply)
 
-                choice = self.engine.choose(live)
+                # A search engine can use the clock allowance; the raw
+                # policy engine ignores it and answers instantly.
+                if isinstance(self.engine, SearchEngine):
+                    choice = self.engine.choose(live, budget_ms=allowance)
+                else:
+                    choice = self.engine.choose(live)
                 print(
                     f"[{game_id}] ply {ply}: {live.san(choice.move)} "
                     f"(p={choice.confidence:.2f} v={choice.value:+.2f} "
@@ -184,6 +190,8 @@ def main(argv=None) -> int:
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--only-from", default="", help="comma-separated usernames allowed to challenge")
     p.add_argument("--speeds", default="bullet,blitz")
+    p.add_argument("--search", action="store_true",
+                   help="look ahead with alpha-beta, spending the clock allowance per move")
     a = p.parse_args(argv)
 
     client = LichessClient(a.token)
@@ -206,6 +214,8 @@ def main(argv=None) -> int:
         p.error("play requires a checkpoint path")
 
     engine = PolicyEngine.from_checkpoint(a.checkpoint, device=a.device, temperature=a.temperature)
+    if a.search:
+        engine = SearchEngine(engine)
     allowed = {u.strip() for u in a.only_from.split(",") if u.strip()} or None
     runner = BotRunner(client, engine, allowed_users=allowed, speeds=set(a.speeds.split(",")))
     runner.run()
