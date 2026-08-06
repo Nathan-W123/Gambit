@@ -1,0 +1,98 @@
+"""Template calibration/classification, against synthetic piece glyphs.
+
+There's no real piece art available in a test environment, so each piece
+symbol gets a deterministic pseudo-random 'glyph' pattern instead of a real
+icon. The point isn't recognising real chess sets here -- it's that the
+calibrate-from-startpos-then-classify pipeline correctly discriminates
+between arbitrary distinct visual patterns, which is the same task real
+piece art poses.
+"""
+
+from __future__ import annotations
+
+import chess
+import numpy as np
+import pytest
+
+from chessml.vision.board import BoardRegion
+from chessml.vision.templates import PieceTemplates, to_gray
+
+SQUARE_PX = 40
+
+
+def _glyph(symbol: str) -> tuple[np.ndarray, np.ndarray]:
+    """A deterministic (fill_mask, edge_mask) pair for this symbol: most real
+    piece art uses a fill colour plus a contrasting outline stroke, precisely
+    so the piece stays visible on either light or dark squares -- a flat
+    single-tone glyph close in value to one of the two backgrounds (as an
+    earlier version of this test used) isn't representative of that and
+    produced spurious failures from washed-out contrast, not a real bug.
+    """
+    rng = np.random.RandomState(abs(hash(symbol)) % (2**32))
+    mask = rng.rand(SQUARE_PX, SQUARE_PX) > 0.5
+    edge = rng.rand(SQUARE_PX, SQUARE_PX) > 0.7
+    return mask & ~edge, mask & edge
+
+
+def _render_square(symbol: str | None, light: bool) -> np.ndarray:
+    """A piece's own colour doesn't invert with the square underneath it in
+    any real chess set (a white piece stays light-coloured on both square
+    colours) -- fill/edge colour here depend only on the piece's side, while
+    only the background follows the square's own colour.
+    """
+    bg = 200.0 if light else 80.0
+    out = np.full((SQUARE_PX, SQUARE_PX), bg)
+    if symbol is not None:
+        fill, edge = _glyph(symbol)
+        fill_ink, edge_ink = (250.0, 10.0) if symbol.isupper() else (10.0, 250.0)
+        out[fill] = fill_ink
+        out[edge] = edge_ink
+    return out
+
+
+def _render_board(board: chess.Board) -> np.ndarray:
+    img = np.zeros((SQUARE_PX * 8, SQUARE_PX * 8, 3), dtype=np.float64)
+    for square in chess.SQUARES:
+        file, rank = chess.square_file(square), chess.square_rank(square)
+        piece = board.piece_at(square)
+        light = (file + rank) % 2 == 1
+        row, col = 7 - rank, file
+        patch = _render_square(piece.symbol() if piece else None, light)
+        img[row * SQUARE_PX : (row + 1) * SQUARE_PX, col * SQUARE_PX : (col + 1) * SQUARE_PX, :] = patch[..., None]
+    return img
+
+
+@pytest.fixture(scope="module")
+def region() -> BoardRegion:
+    return BoardRegion(left=0, top=0, size=SQUARE_PX * 8)
+
+
+@pytest.fixture(scope="module")
+def templates(region) -> PieceTemplates:
+    return PieceTemplates.capture_from_startpos(_render_board(chess.Board()), region)
+
+
+def test_captures_all_twelve_piece_types(templates):
+    real_pieces = {s for s in templates.templates if not s.startswith(".")}
+    assert real_pieces == set("PNBRQKpnbrqk")
+
+
+def test_classifies_an_unseen_position_correctly(templates, region):
+    board = chess.Board("r3k2r/pppq1ppp/2n1bn2/1B2p3/4P3/2N1BN2/PPPQ1PPP/R3K2R w KQkq - 0 1")
+    gray = to_gray(_render_board(board))
+
+    mismatches = []
+    for square in chess.SQUARES:
+        file, rank = chess.square_file(square), chess.square_rank(square)
+        expected = board.piece_at(square)
+        expected_symbol = expected.symbol() if expected else None
+        got = templates.classify(gray, region, file, rank)
+        if got != expected_symbol:
+            mismatches.append((chess.square_name(square), expected_symbol, got))
+
+    assert not mismatches, mismatches
+
+
+def test_classify_before_calibration_raises():
+    with pytest.raises(RuntimeError):
+        PieceTemplates().classify(np.zeros((320, 320)), BoardRegion(0, 0, 320), 0, 0)

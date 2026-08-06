@@ -132,6 +132,49 @@ python -m chessml.bot.lichess play checkpoints/latest.pt --only-from your_userna
 
 Then challenge the bot account from your normal account.
 
+## Playing from any board on screen
+
+`chessml.bot.screen` drives a board purely by reading pixels and clicking --
+for boards that don't have an API: a local GUI, or a site other than
+Lichess. Prefer `bot.lichess` above whenever the API is available; this
+exists for boards that don't have one.
+
+How it works, and what it can and can't know from pixels alone, is in
+`src/chessml/vision/`. Short version:
+
+- **Board location** (`vision/board.py`) is found by geometry -- an 8x8
+  region whose squares alternate in brightness -- so it works on any skin
+  without per-site tuning.
+- **Piece recognition** (`vision/templates.py`) is calibrated on the fly:
+  the first screenshot is assumed to be the starting position, so a
+  template for each of the 12 piece types is cropped straight from it
+  rather than shipped as per-site image assets.
+- **Move detection** (`vision/reader.py`) recovers castling, en passant, and
+  promotion the same way the rest of this project avoids reinventing chess
+  rules: compare the newly observed piece placement against every legal
+  move's *result* using python-chess, and take whichever one matches.
+
+```bash
+pip install -e ".[vision]"
+python -m chessml.bot.screen play checkpoints/latest.pt --colour white
+```
+
+Start a fresh game with the board fully visible, then run the command -- it
+locates the board, calibrates piece templates against the starting
+position, and plays from there.
+
+**Known limits:** under-promotion needs a manual click (only queen
+promotion is automated, since promotion-picker popups are site-specific and
+outside the calibrated board grid); calibration must happen at the starting
+position; recognition accuracy depends on how visually distinct a site's
+piece set is.
+
+**Before pointing this at a specific site, check that site's terms.**
+chess.com's Fair Play policy treats automated or engine-assisted play as
+cheating regardless of the mechanism, enforced by move-matching -- this
+tool would qualify. Lichess's Bot API (above) is the sanctioned way to have
+an engine play there instead of screen automation.
+
 ## Setup
 
 ```bash

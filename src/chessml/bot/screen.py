@@ -1,0 +1,141 @@
+"""Screen-based play: read any on-screen chessboard and click moves onto it.
+
+Unlike bot/lichess.py, which streams game state and posts moves through an
+API (see the README for why that's preferred whenever it's available), this
+drives a board purely through pixels and mouse clicks -- for boards that
+don't expose an API: a local GUI, a non-Lichess site, or an OTB position
+mirrored on screen. See chessml/vision/ for how board location and piece
+recognition work; this module is just the play loop and the mouse.
+
+    python -m chessml.bot.screen play checkpoints/latest.pt --colour white
+
+Start a fresh game with the board fully visible before running this --
+calibration needs to see the starting position once.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+import chess
+
+from ..engine import PolicyEngine
+from ..vision.board import BoardRegion, locate_board
+from ..vision.capture import ScreenCapture
+from ..vision.reader import ScreenBoardReader
+from ..vision.templates import PieceTemplates
+
+
+class MouseController:
+    """Executes a chess move as two clicks: source square, then destination.
+
+    Click-to-move is the universal fallback input method even on sites whose
+    default is drag (Lichess, chess.com, chess24 all accept it), so it's
+    used here instead of a click-and-drag gesture.
+    """
+
+    def __init__(self, region: BoardRegion, click_delay_s: float = 0.08):
+        self.region = region
+        self.click_delay_s = click_delay_s
+
+    def _click(self, x: int, y: int) -> None:
+        import pyautogui
+
+        pyautogui.moveTo(x, y, duration=0.05)
+        pyautogui.click()
+
+    def play(self, move: chess.Move) -> None:
+        fx, fy = self.region.square_center(chess.square_file(move.from_square), chess.square_rank(move.from_square))
+        tx, ty = self.region.square_center(chess.square_file(move.to_square), chess.square_rank(move.to_square))
+        self._click(fx, fy)
+        time.sleep(self.click_delay_s)
+        self._click(tx, ty)
+        if move.promotion:
+            time.sleep(self.click_delay_s)
+            self._pick_promotion(move.promotion, tx, ty)
+
+    def _pick_promotion(self, piece_type: chess.PieceType, dest_x: int, dest_y: int) -> None:
+        """Best-effort only: a promotion picker is a site-specific popup that
+        isn't part of the calibrated board grid, so this can't see it. Only
+        queen promotion is automated (click the destination square again,
+        which is where a queen-first picker is conventionally anchored) --
+        under-promotion needs a manual click.
+        """
+        if piece_type != chess.QUEEN:
+            print(
+                f"under-promotion to {chess.piece_name(piece_type)} needs a manual click "
+                "-- the popup layout isn't known generically",
+                file=sys.stderr,
+            )
+            return
+        self._click(dest_x, dest_y)
+
+
+class ScreenBotRunner:
+    def __init__(self, engine: PolicyEngine, our_colour: chess.Color, temperature: float = 0.0):
+        self.engine = engine
+        self.our_colour = our_colour
+        self.temperature = temperature
+
+    def calibrate(self) -> tuple[BoardRegion, ScreenBoardReader]:
+        capture = ScreenCapture()
+        print("locating board on screen...")
+        region = locate_board(capture.grab())
+        if region is None:
+            raise RuntimeError(
+                "couldn't find an 8x8 board on screen -- make sure it's fully visible, "
+                "not obscured, and try again"
+            )
+        print(f"found board at ({region.left}, {region.top}), {region.size}px")
+
+        print("capturing piece templates from the starting position...")
+        templates = PieceTemplates.capture_from_startpos(capture.grab(), region)
+        return region, ScreenBoardReader(region=region, templates=templates, capture=capture)
+
+    def run(self) -> None:
+        region, reader = self.calibrate()
+        mouse = MouseController(region)
+        board = chess.Board()
+        print(f"playing as {'white' if self.our_colour == chess.WHITE else 'black'} (ctrl-c to stop)")
+
+        while not board.is_game_over(claim_draw=True):
+            if board.turn == self.our_colour:
+                choice = self.engine.choose(board, temperature=self.temperature)
+                print(f"ply {len(board.move_stack)}: {board.san(choice.move)} (p={choice.confidence:.2f})")
+                mouse.play(choice.move)
+                confirmed = reader.wait_for_move(board, timeout_s=5)
+                if confirmed != choice.move:
+                    print(
+                        f"warning: screen shows {board.san(confirmed)}, not the requested move -- "
+                        "playing what actually landed",
+                        file=sys.stderr,
+                    )
+                board.push(confirmed)
+            else:
+                print("waiting for opponent...")
+                move = reader.wait_for_move(board)
+                print(f"opponent played {board.san(move)}")
+                board.push(move)
+
+        print(f"game over: {board.result()} ({board.outcome().termination.name.lower()})")
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("checkpoint", type=Path)
+    p.add_argument("--colour", choices=["white", "black"], required=True)
+    p.add_argument("--temperature", type=float, default=0.0)
+    p.add_argument("--device", default="cpu")
+    a = p.parse_args(argv)
+
+    engine = PolicyEngine.from_checkpoint(a.checkpoint, device=a.device)
+    our_colour = chess.WHITE if a.colour == "white" else chess.BLACK
+    ScreenBotRunner(engine, our_colour, temperature=a.temperature).run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
