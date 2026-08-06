@@ -156,7 +156,7 @@ How it works, and what it can and can't know from pixels alone, is in
 
 ```bash
 pip install -e ".[vision]"
-python -m chessml.bot.screen play checkpoints/latest.pt --colour white
+python -m chessml.bot.screen checkpoints/latest.pt --colour white
 ```
 
 Start a fresh game with the board fully visible, then run the command -- it

@@ -7,7 +7,7 @@ don't expose an API: a local GUI, a non-Lichess site, or an OTB position
 mirrored on screen. See chessml/vision/ for how board location and piece
 recognition work; this module is just the play loop and the mouse.
 
-    python -m chessml.bot.screen play checkpoints/latest.pt --colour white
+    python -m chessml.bot.screen checkpoints/latest.pt --colour white
 
 Start a fresh game with the board fully visible before running this --
 calibration needs to see the starting position once.
