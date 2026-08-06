@@ -83,6 +83,25 @@ def test_shards_round_trip_through_the_dataset(tmp_path):
     assert len(seen) > 1
 
 
+def test_preload_and_lazy_modes_agree(tmp_path):
+    """Preloading concatenates across shards; it must not reorder or drop rows."""
+    rows = positions_from_game(_read_sample_game(), min_plies=10)
+    writer = ShardWriter(tmp_path, shard_size=7)  # forces 4 uneven shards
+    writer.add(rows)
+    writer.close()
+    assert len(sorted(tmp_path.glob("shard_*.npz"))) == 4
+
+    eager = ShardDataset(tmp_path, preload=True)
+    lazy = ShardDataset(tmp_path, preload=False, cache_shards=1)
+    assert len(eager) == len(lazy) == len(rows)
+
+    for i in range(len(rows)):
+        xe, me, ve = eager[i]
+        xl, ml, vl = lazy[i]
+        assert torch.equal(xe, xl), f"row {i} differs between preload and lazy"
+        assert int(me) == int(ml) and float(ve) == float(vl)
+
+
 def test_one_training_step_reduces_loss(tmp_path):
     rows = positions_from_game(_read_sample_game(), min_plies=10)
     writer = ShardWriter(tmp_path, shard_size=100)

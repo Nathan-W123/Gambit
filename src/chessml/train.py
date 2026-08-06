@@ -191,7 +191,9 @@ def main(argv=None) -> int:
     p.add_argument("--clip", type=float, default=1.0)
     p.add_argument("--blocks", type=int, default=6)
     p.add_argument("--channels", type=int, default=128)
-    p.add_argument("--workers", type=int, default=4)
+    # 0 on purpose: the dataset is held in RAM and outruns the net by ~380x,
+    # so workers buy nothing and on Windows each would copy the whole dataset.
+    p.add_argument("--workers", type=int, default=0)
     p.add_argument("--val-fraction", type=float, default=0.02)
     p.add_argument("--log-every", type=int, default=100)
     p.add_argument("--checkpoint-every", type=int, default=500, help="steps; 0 disables")
