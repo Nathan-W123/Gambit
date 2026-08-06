@@ -202,16 +202,44 @@ approach would need, and that is the fork this project did not take.
 
 ## Status
 
-Scaffolding is complete and tested (24 tests), and the full path
-(ingest → shards → train → checkpoint) has been run end to end on real Lichess
-games: 50k positions, one epoch, reaching 21.9% top-1 move agreement. That only
-proves the plumbing works. **No net has been trained for real yet**, so there is
-no playing strength to report.
+First real net trained: `bullet2400-6x128`, one epoch over 5M positions from
+2024-01 with both players ≥2400 in bullet. ~5.5 hours on this CPU.
+
+| metric | value |
+| ------ | ----- |
+| val top-1 move agreement | **46.2%** (100k held-out positions) |
+| val policy loss | 1.772 (≈17% confidence on the human's move) |
+| val value loss | 0.802 |
+| inference | 5 ms/move |
+
+For scale, Maia — the published reference for this approach — tops out near
+50–55%, and that ceiling comes from human unpredictability rather than model
+capacity. Random over ~30 legal moves would be ~3%.
+
+`python tools/inspect_net.py <checkpoint>` checks what it actually plays, which
+top-1 alone will not tell you:
+
+- **Openings are genuinely human.** From the start it plays e4 35% / d4 28% /
+  Nf3 13%; after 1.e4 it answers c5 27% / e6 14% / e5 13%. Left to play itself
+  it produced a correct Najdorf Sicilian, English Attack, accurate well into
+  double digits.
+- **Simple tactics: 3 of 4.** It takes a free queen (67%), a free rook (30%),
+  and recaptures (72%).
+- **It missed mate in one**, ranking Ra8# second at 15% behind a pointless king
+  move. The value head *knew* the position was winning (+0.74); the policy head
+  simply did not pick the mate.
+
+That last point is the honest summary of what this net is. It is an imitator:
+nothing in the loss function rewards winning, only agreeing with humans, and
+artificial mating positions are rare in the training games. This is exactly the
+gap search is meant to close — a one-ply lookahead finds mate in one for free.
 
 ## Next
 
-- Train a first net and measure top-1 move agreement against held-out human games
+- **Search on top of the policy.** The clearest win: the net picks human-like
+  candidate moves in 5 ms, leaving ~595 ms of a 1+1 budget completely unused.
+  Even shallow alpha-beta would fix the missed-mate class of error.
 - Opening book from the same ingest pass; bullet rewards instant book moves
-- Shallow alpha-beta or MCTS on top of the policy — there is latency headroom for it
-- Local GUI (`tools/play.py`) to play the net without going through Lichess
+- A second net at a lower rating floor, for a bot that is fun rather than brutal
+- More data: one epoch over 5M is a first pass, not a converged model
 - Export to ONNX / OpenVINO to use the Arc iGPU and NPU for inference
