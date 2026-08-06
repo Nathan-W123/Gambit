@@ -154,6 +154,26 @@ def test_prefer_breaks_a_misread_destination_tie():
     assert match_moves(prior, raw, max_plies=1, prefer=nf3) == [nf3]
 
 
+def test_prefer_anchors_a_two_square_misread():
+    """The live ply-18 stall: after Bxa6, the landed bishop read as empty
+    AND the king on e7 misread as a knight -- two bad squares. With the
+    played move anchoring it, the unique best fit is still accepted; with
+    no anchor it must not be."""
+    prior = chess.Board()
+    for san in ["e4", "e6", "d4", "d5", "Nc3", "c6", "e5", "g5", "f4", "Qe7",
+                "fxg5", "c5", "h4", "Qd8", "Nf3", "Na6", "Bb5+", "Ke7"]:
+        prior.push_san(san)
+    bxa6 = prior.parse_san("Bxa6")
+    after = prior.copy()
+    after.push(bxa6)
+    raw = board_placement(after)
+    raw[chess.A6] = None  # the landed bishop reads empty
+    raw[chess.E7] = "n"  # the king misreads as a knight
+
+    assert match_moves(prior, raw, max_plies=1, max_mismatches=2) is None
+    assert match_moves(prior, raw, max_plies=1, max_mismatches=2, prefer=bxa6) == [bxa6]
+
+
 def test_prefer_resolves_the_two_ply_variant_too():
     """Same misread destination, but the opponent has already replied."""
     prior = chess.Board()

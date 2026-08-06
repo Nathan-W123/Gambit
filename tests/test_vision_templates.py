@@ -81,10 +81,34 @@ def templates(region) -> PieceTemplates:
 def test_captures_all_twelve_piece_types(templates):
     assert set(templates.signatures) == set("PNBRQKpnbrqk")
     assert set(templates.empties) == {0, 1}
-    for symbol in "PNBRpnbr":  # start position samples these on both colours
+    for symbol in "PNBRQKpnbrqk":
+        # Kings and queens get their missing square colour synthesised from
+        # the empties, so every piece covers both colours.
         assert set(templates.signatures[symbol]) == {0, 1}
-    for symbol in "QKqk":  # one sample each -> one square colour only
-        assert len(templates.signatures[symbol]) == 1
+
+
+def test_king_on_opposite_coloured_square_classifies(templates, region):
+    """Regression: the king only samples one square colour at calibration,
+    and a raw cross-colour fallback carries the wrong contrast scale --
+    live, a black king on dark e7 read as a knight."""
+    board = chess.Board("rnbq1bnr/ppppkppp/4p3/8/8/8/PPPPPPPP/RNBQKBNR w KQ - 0 1")
+    gray = to_gray(_render_board(board))
+
+    assert templates.classify(gray, region, 4, 6) == "k"  # e7, dark square
+
+
+def test_faint_piece_under_highlight_tint_classifies(templates, region):
+    """Regression: a highlight alpha-blend compresses a glyph's contrast,
+    and a plain distance then loses faint pieces to the empty hypothesis --
+    live, a bishop that had just captured on a6 read as empty."""
+    board = chess.Board()
+    board.push_san("e4")
+    img = _render_board(board)
+    row, col = 7 - 3, 4  # e4
+    tile = img[row * SQUARE_PX : (row + 1) * SQUARE_PX, col * SQUARE_PX : (col + 1) * SQUARE_PX, :]
+    tile[:] = tile * 0.65 + 0.35 * 180.0  # alpha-blend toward a highlight colour
+
+    assert templates.classify(to_gray(img), region, 4, 3) == "P"
 
 
 def test_classifies_an_unseen_position_correctly(templates, region):

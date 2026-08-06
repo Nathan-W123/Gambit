@@ -63,6 +63,21 @@ def _parity(file: int, rank: int) -> int:
     return (file + rank) % 2
 
 
+def _projection_distance(glyph: np.ndarray, signature: np.ndarray) -> float:
+    """Distance after fitting an optimal gain to the signature.
+
+    Highlight tints alpha-blend the whole square toward a colour, which
+    compresses a glyph's contrast without changing its shape -- a plain
+    distance then loses faint pieces to the empty hypothesis (a freshly
+    landed bishop on a tinted square read as empty). Fitting a bounded
+    scalar gain makes matching contrast-tolerant while the clamp keeps a
+    shape mismatch from being explained away by extreme scaling.
+    """
+    denom = float(np.sum(signature**2)) + 1e-9
+    gain = min(1.5, max(0.5, float(np.sum(glyph * signature)) / denom))
+    return float(np.sum((glyph - gain * signature) ** 2))
+
+
 def detect_flipped(rgb: np.ndarray, region: BoardRegion) -> bool:
     """True if the board is shown from Black's point of view.
 
@@ -127,6 +142,21 @@ class PieceTemplates:
         signatures: dict[str, dict[int, np.ndarray]] = {}
         for (symbol, parity), glyphs in buckets.items():
             signatures.setdefault(symbol, {})[parity] = np.mean(glyphs, axis=0)
+
+        # Kings and queens appear on one square colour only, and a raw
+        # cross-colour fallback carries the wrong contrast scale -- live, a
+        # king on a dark square lost to the knight's correctly-faint dark
+        # signature. The missing signature can be synthesised *exactly*: an
+        # opaque piece's crop is background-independent over its own pixels
+        # and equals the background elsewhere, so
+        #   glyph_on_q = glyph_on_p + (empty_p - empty_q)
+        # holds pixel-for-pixel (up to antialiased edges).
+        for symbol, by_parity in signatures.items():
+            for parity in (0, 1):
+                if parity not in by_parity:
+                    other = 1 - parity
+                    synth = by_parity[other] + (empties[other] - empties[parity])
+                    by_parity[parity] = synth - synth.mean()
         return cls(signatures=signatures, empties=empties)
 
     def classify(self, gray: np.ndarray, region: BoardRegion, file: int, rank: int) -> str | None:
@@ -157,9 +187,9 @@ class PieceTemplates:
                 empty_best = min(empty_best, float(np.sum(glyph**2)))
                 for symbol, by_parity in self.signatures.items():
                     signature = by_parity.get(parity)
-                    if signature is None:  # king/queen seen only on the other colour
+                    if signature is None:  # pre-synthesis templates; defensive
                         signature = next(iter(by_parity.values()))
-                    dist = float(np.sum((glyph - signature) ** 2))
+                    dist = _projection_distance(glyph, signature)
                     if dist < best_dist:
                         best_symbol, best_dist = symbol, dist
         return None if empty_best <= best_dist else best_symbol
