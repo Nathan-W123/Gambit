@@ -136,3 +136,35 @@ def test_rejects_a_mismatch_that_fits_two_moves_equally():
     raw[chess.B1] = None
 
     assert match_moves(prior, raw, max_plies=1) is None
+
+
+def test_prefer_breaks_a_misread_destination_tie():
+    """The caller knows which move it just played. When the destination
+    square misreads (a faint piece), every landing square of the moved
+    piece ties -- as happened live with Nf3/Ne2/Nh3 -- and the intended
+    move resolves it."""
+    prior = chess.Board()
+    for san in ["e4", "b6", "d4", "Bb7", "Nc3", "g6"]:
+        prior.push_san(san)
+    nf3 = prior.parse_san("Nf3")
+    raw = board_placement(prior)
+    raw[chess.G1] = None  # knight left g1, but its destination reads empty
+
+    assert match_moves(prior, raw, max_plies=1) is None
+    assert match_moves(prior, raw, max_plies=1, prefer=nf3) == [nf3]
+
+
+def test_prefer_resolves_the_two_ply_variant_too():
+    """Same misread destination, but the opponent has already replied."""
+    prior = chess.Board()
+    for san in ["e4", "b6", "d4", "Bb7", "Nc3", "g6"]:
+        prior.push_san(san)
+    nf3 = prior.parse_san("Nf3")
+    after = prior.copy()
+    after.push(nf3)
+    bg7 = after.parse_san("Bg7")
+    after.push(bg7)
+    raw = board_placement(after)
+    raw[chess.F3] = None  # our knight's destination still unreadable
+
+    assert match_moves(prior, raw, max_plies=2, prefer=nf3) == [nf3, bg7]

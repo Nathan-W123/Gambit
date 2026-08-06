@@ -53,9 +53,10 @@ def _resize(img: np.ndarray, size: int) -> np.ndarray:
     return img[rows][:, cols]
 
 
-def _crop_square(gray: np.ndarray, region: BoardRegion, file: int, rank: int) -> np.ndarray:
+def _crop_square(gray: np.ndarray, region: BoardRegion, file: int, rank: int, dx: int = 0, dy: int = 0) -> np.ndarray:
     x0, y0, x1, y1 = region.square_bbox(file, rank)
-    return _resize(gray[y0:y1, x0:x1], TEMPLATE_SIZE)
+    y0, x0 = max(0, y0 + dy), max(0, x0 + dx)
+    return _resize(gray[y0 : y1 + dy, x0 : x1 + dx], TEMPLATE_SIZE)
 
 
 def _parity(file: int, rank: int) -> int:
@@ -129,20 +130,36 @@ class PieceTemplates:
         return cls(signatures=signatures, empties=empties)
 
     def classify(self, gray: np.ndarray, region: BoardRegion, file: int, rank: int) -> str | None:
-        """Return the piece symbol ('P', 'n', ...) at this square, or None if empty."""
+        """Return the piece symbol ('P', 'n', ...) at this square, or None if empty.
+
+        Crops are compared at nine +-1px alignment offsets and the best-
+        aligned distance wins. Squares crop at different sub-pixel phases
+        (board size is rarely a multiple of 8), so a signature sampled on
+        one square meets crops on another square slightly shifted -- and a
+        1px shift costs roughly the glyph's edge energy, which for the
+        faintest piece/square combinations (white on light, black on dark)
+        is enough to lose to the empty hypothesis. Piece types with a
+        single calibration sample per square colour (N, B, R) have no
+        multi-sample averaging to blur the phase away, so they are the ones
+        that flipped in practice: a white knight on f3 read as empty.
+        """
         if not self.signatures or not self.empties:
             raise RuntimeError("no templates captured yet -- call capture_from_startpos first")
         parity = _parity(file, rank)
-        glyph = _crop_square(gray, region, file, rank) - self.empties[parity]
-        glyph = glyph - glyph.mean()
-        # An empty square's glyph is ~zero, so "empty" is simply the zero
-        # signature competing on the same distance metric as the pieces.
-        best_symbol, best_dist = None, float(np.sum(glyph**2))
-        for symbol, by_parity in self.signatures.items():
-            signature = by_parity.get(parity)
-            if signature is None:  # king/queen seen only on the other colour
-                signature = next(iter(by_parity.values()))
-            dist = float(np.sum((glyph - signature) ** 2))
-            if dist < best_dist:
-                best_symbol, best_dist = symbol, dist
-        return best_symbol
+        best_symbol, best_dist = None, float("inf")
+        empty_best = float("inf")
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                glyph = _crop_square(gray, region, file, rank, dx, dy) - self.empties[parity]
+                glyph = glyph - glyph.mean()
+                # An empty square's glyph is ~zero, so "empty" is simply the
+                # zero signature competing on the same distance metric.
+                empty_best = min(empty_best, float(np.sum(glyph**2)))
+                for symbol, by_parity in self.signatures.items():
+                    signature = by_parity.get(parity)
+                    if signature is None:  # king/queen seen only on the other colour
+                        signature = next(iter(by_parity.values()))
+                    dist = float(np.sum((glyph - signature) ** 2))
+                    if dist < best_dist:
+                        best_symbol, best_dist = symbol, dist
+        return None if empty_best <= best_dist else best_symbol

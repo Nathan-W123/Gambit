@@ -54,6 +54,7 @@ def match_moves(
     raw: dict[int, str | None],
     max_plies: int = 1,
     max_mismatches: int = 1,
+    prefer: chess.Move | None = None,
 ) -> list[chess.Move] | None:
     """Which legal move *sequence* (up to max_plies) leads from `board` to
     the placement in `raw`.
@@ -68,13 +69,19 @@ def match_moves(
     Sites decorate individual squares in ways calibration never saw -- the
     red glow under a checked king being the canonical one -- and a single
     decorated square must not stall recognition of an otherwise
-    unambiguous move. Ambiguity (two sequences fitting equally well)
-    rejects the frame rather than guessing.
+    unambiguous move.
+
+    Ambiguity (several sequences fitting equally well) rejects the frame
+    rather than guessing -- unless `prefer` names the move the caller just
+    played and exactly one tied sequence starts with it. The canonical tie:
+    the moved piece's own destination square misreads, so every legal
+    landing square of that piece explains the observation equally, and only
+    the caller knows which one was intended.
     """
     frontier = [(board, [])]
     for _ in range(max_plies):
-        best: tuple[int, list[chess.Move]] | None = None
-        tied = False
+        best_count: int | None = None
+        best_seqs: list[list[chess.Move]] = []
         upcoming = []
         for position, seq in frontier:
             for move in position.legal_moves:
@@ -85,13 +92,17 @@ def match_moves(
                 if mismatches == 0:
                     return seq + [move]
                 if mismatches <= max_mismatches:
-                    if best is None or mismatches < best[0]:
-                        best, tied = (mismatches, seq + [move]), False
-                    elif mismatches == best[0]:
-                        tied = True
+                    if best_count is None or mismatches < best_count:
+                        best_count, best_seqs = mismatches, [seq + [move]]
+                    elif mismatches == best_count:
+                        best_seqs.append(seq + [move])
                 upcoming.append((trial, seq + [move]))
-        if best is not None and not tied:
-            return best[1]
+        if len(best_seqs) == 1:
+            return best_seqs[0]
+        if len(best_seqs) > 1 and prefer is not None:
+            preferred = [s for s in best_seqs if s[0] == prefer]
+            if len(preferred) == 1:
+                return preferred[0]
         frontier = upcoming
     return None
 
@@ -108,7 +119,7 @@ class ScreenBoardReader:
         local = BoardRegion(left=0, top=0, size=self.region.size, flipped=self.region.flipped)
         return read_raw_board(rgb, local, self.templates)
 
-    def wait_for_moves(self, board: chess.Board, timeout_s: float = 3600, poll_s: float = 0.15, max_plies: int = 1) -> list[chess.Move]:
+    def wait_for_moves(self, board: chess.Board, timeout_s: float = 3600, poll_s: float = 0.15, max_plies: int = 1, prefer: chess.Move | None = None) -> list[chess.Move]:
         """Block until the screen shows the result of a legal move sequence
         (up to max_plies) from `board`, and return that sequence. Used both
         for the opponent's moves and to confirm our own gestures landed --
@@ -129,7 +140,7 @@ class ScreenBoardReader:
             # as if the opponent had already replied. Real positions persist
             # across polls; artifacts don't.
             if raw != current and raw == previous:
-                moves = match_moves(board, raw, max_plies=max_plies)
+                moves = match_moves(board, raw, max_plies=max_plies, prefer=prefer)
                 if moves is not None:
                     if self.verbose:
                         trial = board.copy(stack=False)

@@ -133,6 +133,42 @@ def test_calibrates_and_classifies_on_a_flipped_board(region):
     assert templates.classify(gray, flipped_region, 3, 7) == "q"  # d8
 
 
+def test_classifies_despite_one_pixel_board_shift():
+    """Regression: squares crop at different sub-pixel phases, so a
+    signature sampled on one square meets slightly shifted crops on
+    another. A 1px global shift of the board must not flip any square --
+    live, it read a white knight on f3 as empty.
+
+    The board is embedded in a padded canvas the way a real screenshot
+    surrounds a real board: jittered crops read past the board edge, and
+    against a bare image boundary they would clip and resample instead.
+    """
+    pad = 4
+
+    def canvas(board: chess.Board) -> np.ndarray:
+        img = _render_board(board)
+        out = np.full((img.shape[0] + 2 * pad, img.shape[1] + 2 * pad, 3), 128.0)
+        out[pad:-pad, pad:-pad, :] = img
+        return out
+
+    region = BoardRegion(left=pad, top=pad, size=SQUARE_PX * 8)
+    templates = PieceTemplates.capture_from_startpos(canvas(chess.Board()), region)
+
+    board = chess.Board("r3k2r/pppq1ppp/2n1bn2/1B2p3/4P3/2N1BN2/PPPQ1PPP/R3K2R w KQkq - 0 1")
+    gray = to_gray(np.roll(canvas(board), (1, 1), axis=(0, 1)))
+
+    mismatches = []
+    for square in chess.SQUARES:
+        file, rank = chess.square_file(square), chess.square_rank(square)
+        expected = board.piece_at(square)
+        expected_symbol = expected.symbol() if expected else None
+        got = templates.classify(gray, region, file, rank)
+        if got != expected_symbol:
+            mismatches.append((chess.square_name(square), expected_symbol, got))
+
+    assert not mismatches, mismatches
+
+
 def test_highlighted_squares_still_classify(templates, region):
     """Regression: sites tint the last move's squares. A brightness shift on
     a square must not flip its piece into reading as empty (as happened to

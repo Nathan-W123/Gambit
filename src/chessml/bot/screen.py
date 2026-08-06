@@ -215,8 +215,9 @@ class ScreenBotRunner:
                 try:
                     # max_plies=2: a fast opponent can reply within one
                     # polling interval, in which case the first stable frame
-                    # is already two plies ahead of `board`.
-                    confirmed = reader.wait_for_moves(board, timeout_s=5, max_plies=2)
+                    # is already two plies ahead of `board`. prefer breaks
+                    # misread-destination ties toward the move we just made.
+                    confirmed = reader.wait_for_moves(board, timeout_s=5, max_plies=2, prefer=choice.move)
                 except TimeoutError:
                     # The gesture landed but the board never changed --
                     # usually the site's move-method setting only accepts
@@ -227,7 +228,7 @@ class ScreenBotRunner:
                     print(f"move didn't register via {self.gesture} -- retrying via {other}", file=sys.stderr)
                     mouse.play(choice.move, other)
                     try:
-                        confirmed = reader.wait_for_moves(board, timeout_s=5, max_plies=2)
+                        confirmed = reader.wait_for_moves(board, timeout_s=5, max_plies=2, prefer=choice.move)
                     except TimeoutError:
                         raise TimeoutError(
                             "the move registered via neither click nor drag. Either the "
