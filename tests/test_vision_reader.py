@@ -8,8 +8,47 @@ tests exercise that against real python-chess boards.
 from __future__ import annotations
 
 import chess
+import pytest
 
-from chessml.vision.reader import board_placement, match_move, match_moves
+from chessml.vision.reader import ScreenBoardReader, board_placement, match_move, match_moves
+
+
+class ScriptedReader(ScreenBoardReader):
+    """Feeds wait_for_moves a fixed sequence of raw boards (last one repeats)."""
+
+    def __init__(self, frames):
+        super().__init__(region=None, templates=None, capture=None, verbose=False)
+        self._frames = list(frames)
+
+    def raw_board(self):
+        return self._frames.pop(0) if len(self._frames) > 1 else self._frames[0]
+
+
+def _placement_after(*sans: str) -> dict:
+    board = chess.Board()
+    for san in sans:
+        board.push_san(san)
+    return board_placement(board)
+
+
+def test_wait_for_moves_ignores_transient_frames():
+    """A single mid-animation frame can look like a legal move (a piece
+    passing over a square it could have stopped on) -- only a placement
+    seen on two consecutive polls may be trusted."""
+    reader = ScriptedReader([
+        _placement_after("e3"),  # transient: pawn glimpsed mid-glide at e3
+        _placement_after("e4"),  # the real move, from here on
+    ])
+    moves = reader.wait_for_moves(chess.Board(), timeout_s=2, poll_s=0.01)
+    assert [m.uci() for m in moves] == ["e2e4"]
+
+
+def test_wait_for_moves_times_out_on_stable_garbage():
+    junk = _placement_after()
+    junk[chess.E4] = "q"  # no legal move puts a black queen there
+    reader = ScriptedReader([junk])
+    with pytest.raises(TimeoutError):
+        reader.wait_for_moves(chess.Board(), timeout_s=0.1, poll_s=0.01)
 
 
 def test_matches_a_two_ply_sequence_when_the_opponent_was_fast():

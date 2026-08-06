@@ -93,29 +93,35 @@ class ScreenBoardReader:
         """
         deadline = time.monotonic() + timeout_s
         current = board_placement(board)
+        previous: dict[int, str | None] | None = None
         reported: dict[int, str | None] | None = None
         while time.monotonic() < deadline:
             raw = self.raw_board()
-            if raw != current:
+            # Only act on a placement seen on two consecutive polls. A single
+            # frame can be a mid-drag or mid-animation state, and if such a
+            # transient happens to look like the result of a legal sequence
+            # (e.g. a piece gliding over a square it could have stopped on),
+            # trusting it desyncs the tracked board -- the bot then plays on
+            # as if the opponent had already replied. Real positions persist
+            # across polls; artifacts don't.
+            if raw != current and raw == previous:
                 moves = match_moves(board, raw, max_plies=max_plies)
                 if moves is not None:
                     return moves
-                # A mid-drag frame or a misread square matches no legal move
-                # -- keep polling rather than trusting it. But if the same
-                # unmatched placement keeps coming back, say which squares
-                # disagree: that is how template misreads show themselves.
+                # Stable but matching nothing: that is what a template
+                # misread looks like, so say which squares disagree.
                 if self.verbose and raw != reported:
-                    if reported is not None:  # second sighting in a row matters, first may be mid-gesture
-                        diffs = [
-                            f"{chess.square_name(sq)}:{current[sq] or '.'}->{raw[sq] or '.'}"
-                            for sq in chess.SQUARES
-                            if raw[sq] != current[sq]
-                        ]
-                        print(
-                            f"screen changed but matches no legal move ({', '.join(diffs[:8])}"
-                            f"{', ...' if len(diffs) > 8 else ''})",
-                            file=sys.stderr,
-                        )
+                    diffs = [
+                        f"{chess.square_name(sq)}:{current[sq] or '.'}->{raw[sq] or '.'}"
+                        for sq in chess.SQUARES
+                        if raw[sq] != current[sq]
+                    ]
+                    print(
+                        f"screen changed but matches no legal move ({', '.join(diffs[:8])}"
+                        f"{', ...' if len(diffs) > 8 else ''})",
+                        file=sys.stderr,
+                    )
                     reported = raw
+            previous = raw
             time.sleep(poll_s)
         raise TimeoutError("no legal move observed on screen before timeout")
