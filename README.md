@@ -98,8 +98,16 @@ Archive sizes, so you can pick a month to match your patience: 2013-01 is 17 MB,
 lower ratings, so they are for testing the plumbing, not for training something
 you want to play.
 
-Positions are stored bit-packed at 141 bytes each, so 20M positions is about
-2.8 GB on disk.
+Positions are bit-packed to 141 bytes, but the shards compress to about
+**11.6 bytes per position** in practice — the planes are mostly empty, so they
+deflate hard. 20M positions is roughly 230 MB on disk, not the 2.8 GB the raw
+size suggests.
+
+Rating filters bite harder than you would expect. Requiring *both* players
+≥2400 in bullet keeps about **1.3% of games**, so reaching 5M positions means
+streaming ~1.5 GB of archive. Requiring only *one* player ≥2400 keeps more
+games but fewer usable positions per game (you would only learn from the strong
+side), which works out worse per byte: 391 MB vs 293 MB per million positions.
 
 ### Why not train locally
 
