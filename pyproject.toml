@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chessml"
+version = "0.1.0"
+description = "A neural network that plays bullet chess"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2",
+    "python-chess>=1.999",
+    "numpy>=1.26",
+    "zstandard>=0.22",
+    "requests>=2.31",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

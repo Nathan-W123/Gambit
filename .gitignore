@@ -9,7 +9,10 @@ venv/
 
 # Data & model artifacts
 data/
+checkpoints/
 *.pgn
+*.pgn.zst
+*.npz
 *.pt
 *.pth
 *.ckpt
