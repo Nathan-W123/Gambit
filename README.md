@@ -73,23 +73,40 @@ There is no NVIDIA GPU on this machine (Intel Arc integrated), so the intended
 workflow is train on a rented GPU, infer locally on CPU. `train.py` picks
 cuda / xpu / cpu at runtime, so the same command works in both places.
 
+Ingest streams straight from the URL and stops as soon as it has enough, so you
+download a slice rather than the whole archive. Do not `curl` these first: the
+recent months are ~31 GB.
+
 ```bash
-# 1. Get a month of games from https://database.lichess.org/ (tens of GB)
-curl -O https://database.lichess.org/standard/lichess_db_standard_rated_2024-01.pgn.zst
+DB=https://database.lichess.org/standard
 
-# 2. Filter to strong bullet games and pack into shards (streams the archive)
-python -m chessml.data.ingest lichess_db_standard_rated_2024-01.pgn.zst data/shards \
-    --min-elo 2000 --max-positions 20000000
+# Smoke test the pipeline end to end (~1 MB of transfer, a couple of minutes)
+python -m chessml.data.ingest $DB/lichess_db_standard_rated_2013-01.pgn.zst \
+    data/smoke --min-elo 1500 --max-positions 50000 --all-time-controls
+python -m chessml.train data/smoke --epochs 1 --batch-size 256 --blocks 4 --channels 64
 
-# 3. Train
+# The real run
+python -m chessml.data.ingest $DB/lichess_db_standard_rated_2024-01.pgn.zst \
+    data/shards --min-elo 2000 --max-positions 20000000
 python -m chessml.train data/shards --epochs 2 --batch-size 512
 
-# 4. Play it locally
 python tools/play.py checkpoints/latest.pt
 ```
 
+Archive sizes, so you can pick a month to match your patience: 2013-01 is 17 MB,
+2016-01 is 831 MB, 2024-01 is 31 GB. Older months have fewer bullet games and
+lower ratings, so they are for testing the plumbing, not for training something
+you want to play.
+
 Positions are stored bit-packed at 141 bytes each, so 20M positions is about
 2.8 GB on disk.
+
+### Why not train locally
+
+Measured on this CPU: **~180 positions/second**. A 20M-position epoch would take
+roughly 31 hours. A rented T4 does this in well under an hour. Inference is the
+opposite story — 9 ms/move locally is fine, which is why the split is train
+remote, play local.
 
 ## Playing on Lichess
 
@@ -118,11 +135,27 @@ py -m venv .venv
 Torch installs the CPU build by default here; on a training box install the CUDA
 build instead.
 
+## Where the data comes from
+
+Worth being explicit, because "Lichess" means two unrelated things here:
+
+- **database.lichess.org** — static monthly dumps of games humans already
+  played. This is the *only* source of training data.
+- **lichess.org/api** — the live Bot API. Play only, never training.
+
+The simulator does not generate training data. Under supervised learning there
+is no self-play: the net learns from human moves, and python-chess is used to
+*replay* archived games so each position can be encoded, then again at play
+time to track state and enumerate legal moves. Self-play is what an AlphaZero
+approach would need, and that is the fork this project did not take.
+
 ## Status
 
-Scaffolding is complete and tested (24 tests). **The net has not been trained
-yet** — every number above is architecture and latency, not playing strength.
-Nothing here knows how to play chess so far.
+Scaffolding is complete and tested (24 tests), and the full path
+(ingest → shards → train → checkpoint) has been run end to end on real Lichess
+games: 50k positions, one epoch, reaching 21.9% top-1 move agreement. That only
+proves the plumbing works. **No net has been trained for real yet**, so there is
+no playing strength to report.
 
 ## Next
 
