@@ -13,6 +13,7 @@ shows. Exactly one should.
 
 from __future__ import annotations
 
+import sys
 import time
 from dataclasses import dataclass
 
@@ -44,11 +45,30 @@ def match_move(board: chess.Board, raw: dict[int, str | None]) -> chess.Move | N
     promotion (the visible piece at the destination picks the promotion
     type) -- all for free, from python-chess's own legal move list.
     """
-    for move in board.legal_moves:
-        trial = board.copy(stack=False)
-        trial.push(move)
-        if board_placement(trial) == raw:
-            return move
+    seq = match_moves(board, raw, max_plies=1)
+    return seq[0] if seq else None
+
+
+def match_moves(board: chess.Board, raw: dict[int, str | None], max_plies: int = 1) -> list[chess.Move] | None:
+    """Which legal move *sequence* (up to max_plies) leads from `board` to
+    the placement in `raw`.
+
+    Multi-ply matching exists because the screen can outrun the poll: a
+    fast opponent replies within one polling interval, so the first stable
+    frame after our move is already two plies ahead and matches no single
+    legal move. Breadth-first, so the shortest matching sequence wins.
+    """
+    frontier = [(board, [])]
+    for _ in range(max_plies):
+        upcoming = []
+        for position, seq in frontier:
+            for move in position.legal_moves:
+                trial = position.copy(stack=False)
+                trial.push(move)
+                if board_placement(trial) == raw:
+                    return seq + [move]
+                upcoming.append((trial, seq + [move]))
+        frontier = upcoming
     return None
 
 
@@ -57,26 +77,45 @@ class ScreenBoardReader:
     region: BoardRegion
     templates: PieceTemplates
     capture: ScreenCapture
+    verbose: bool = True
 
     def raw_board(self) -> dict[int, str | None]:
         rgb = self.capture.grab((self.region.left, self.region.top, self.region.size, self.region.size))
         local = BoardRegion(left=0, top=0, size=self.region.size, flipped=self.region.flipped)
         return read_raw_board(rgb, local, self.templates)
 
-    def wait_for_move(self, board: chess.Board, timeout_s: float = 3600, poll_s: float = 0.15) -> chess.Move:
-        """Block until the screen shows the result of exactly one legal move
-        from `board`. Used for both the opponent's moves and to confirm our
-        own clicks actually landed.
+    def wait_for_moves(self, board: chess.Board, timeout_s: float = 3600, poll_s: float = 0.15, max_plies: int = 1) -> list[chess.Move]:
+        """Block until the screen shows the result of a legal move sequence
+        (up to max_plies) from `board`, and return that sequence. Used both
+        for the opponent's moves and to confirm our own gestures landed --
+        the latter with max_plies=2, because a fast opponent can reply
+        before we ever see our own move alone on the board.
         """
         deadline = time.monotonic() + timeout_s
         current = board_placement(board)
+        reported: dict[int, str | None] | None = None
         while time.monotonic() < deadline:
             raw = self.raw_board()
             if raw != current:
-                move = match_move(board, raw)
-                if move is not None:
-                    return move
+                moves = match_moves(board, raw, max_plies=max_plies)
+                if moves is not None:
+                    return moves
                 # A mid-drag frame or a misread square matches no legal move
-                # -- keep polling rather than trusting it.
+                # -- keep polling rather than trusting it. But if the same
+                # unmatched placement keeps coming back, say which squares
+                # disagree: that is how template misreads show themselves.
+                if self.verbose and raw != reported:
+                    if reported is not None:  # second sighting in a row matters, first may be mid-gesture
+                        diffs = [
+                            f"{chess.square_name(sq)}:{current[sq] or '.'}->{raw[sq] or '.'}"
+                            for sq in chess.SQUARES
+                            if raw[sq] != current[sq]
+                        ]
+                        print(
+                            f"screen changed but matches no legal move ({', '.join(diffs[:8])}"
+                            f"{', ...' if len(diffs) > 8 else ''})",
+                            file=sys.stderr,
+                        )
+                    reported = raw
             time.sleep(poll_s)
         raise TimeoutError("no legal move observed on screen before timeout")

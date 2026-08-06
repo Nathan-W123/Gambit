@@ -9,7 +9,20 @@ from __future__ import annotations
 
 import chess
 
-from chessml.vision.reader import board_placement, match_move
+from chessml.vision.reader import board_placement, match_move, match_moves
+
+
+def test_matches_a_two_ply_sequence_when_the_opponent_was_fast():
+    """The screen can be two plies ahead of the tracked board: our move
+    landed and a bullet opponent replied inside one polling interval."""
+    prior = chess.Board()
+    after = chess.Board()
+    after.push_san("e4")
+    after.push_san("c5")
+
+    assert match_moves(prior, board_placement(after), max_plies=1) is None
+    seq = match_moves(prior, board_placement(after), max_plies=2)
+    assert [m.uci() for m in seq] == ["e2e4", "c7c5"]
 
 
 def test_matches_a_quiet_move():

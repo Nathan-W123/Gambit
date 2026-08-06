@@ -38,9 +38,49 @@ class MouseController:
     one, watches the board, and falls back to the other.
     """
 
-    def __init__(self, region: BoardRegion, click_delay_s: float = 0.08):
+    def __init__(self, region: BoardRegion, click_delay_s: float = 0.08, settle_s: float = 0.3):
         self.region = region
         self.click_delay_s = click_delay_s
+        self.settle_s = settle_s
+
+    def _wait_for_idle_cursor(self, timeout_s: float = 3.0) -> None:
+        """Block until the physical mouse has been still for settle_s.
+
+        The human opponent shares this mouse: right after they drop their
+        piece their hand is still on it, and starting an injected drag at
+        that moment mixes their movements into ours and corrupts the
+        gesture. First move works, every reply breaks -- so wait for the
+        hand to come off.
+        """
+        if self.settle_s <= 0:
+            return
+        import pyautogui
+
+        deadline = time.monotonic() + timeout_s
+        last = pyautogui.position()
+        still_since = time.monotonic()
+        while time.monotonic() < deadline:
+            time.sleep(0.05)
+            pos = pyautogui.position()
+            if pos != last:
+                last = pos
+                still_since = time.monotonic()
+            elif time.monotonic() - still_since >= self.settle_s:
+                return
+
+    def _park(self) -> None:
+        """Move the cursor off the board after a gesture, so it neither
+        triggers hover effects over pieces nor sits where the opponent
+        wants to grab.
+        """
+        import pyautogui
+
+        screen_w, screen_h = pyautogui.size()
+        x = self.region.left + self.region.size + 60
+        if x >= screen_w:
+            x = max(0, self.region.left - 60)
+        y = min(self.region.top + self.region.size // 2, screen_h - 1)
+        pyautogui.moveTo(x, y, duration=0.05)
 
     def _click(self, x: int, y: int) -> None:
         """Explicit press-hold-release rather than pyautogui.click(): an
@@ -65,6 +105,7 @@ class MouseController:
         pyautogui.mouseUp()
 
     def play(self, move: chess.Move, gesture: str = "click") -> None:
+        self._wait_for_idle_cursor()
         fx, fy = self.region.square_center(chess.square_file(move.from_square), chess.square_rank(move.from_square))
         tx, ty = self.region.square_center(chess.square_file(move.to_square), chess.square_rank(move.to_square))
         if gesture == "drag":
@@ -76,6 +117,7 @@ class MouseController:
         if move.promotion:
             time.sleep(self.click_delay_s)
             self._pick_promotion(move.promotion, tx, ty)
+        self._park()
 
     def _pick_promotion(self, piece_type: chess.PieceType, dest_x: int, dest_y: int) -> None:
         """Best-effort only: a promotion picker is a site-specific popup that
@@ -128,7 +170,10 @@ class ScreenBotRunner:
                 print(f"ply {len(board.move_stack)}: {board.san(choice.move)} (p={choice.confidence:.2f})")
                 mouse.play(choice.move, self.gesture)
                 try:
-                    confirmed = reader.wait_for_move(board, timeout_s=5)
+                    # max_plies=2: a fast opponent can reply within one
+                    # polling interval, in which case the first stable frame
+                    # is already two plies ahead of `board`.
+                    confirmed = reader.wait_for_moves(board, timeout_s=5, max_plies=2)
                 except TimeoutError:
                     # The gesture landed but the board never changed --
                     # usually the site's move-method setting only accepts
@@ -139,7 +184,7 @@ class ScreenBotRunner:
                     print(f"move didn't register via {self.gesture} -- retrying via {other}", file=sys.stderr)
                     mouse.play(choice.move, other)
                     try:
-                        confirmed = reader.wait_for_move(board, timeout_s=5)
+                        confirmed = reader.wait_for_moves(board, timeout_s=5, max_plies=2)
                     except TimeoutError:
                         raise TimeoutError(
                             "the move registered via neither click nor drag. Either the "
@@ -148,18 +193,22 @@ class ScreenBotRunner:
                             "which (see README, 'When moves don't register')."
                         ) from None
                     self.gesture = other
-                if confirmed != choice.move:
+                if confirmed[0] != choice.move:
                     print(
-                        f"warning: screen shows {board.san(confirmed)}, not the requested move -- "
+                        f"warning: screen shows {board.san(confirmed[0])}, not the requested move -- "
                         "playing what actually landed",
                         file=sys.stderr,
                     )
-                board.push(confirmed)
+                for move in confirmed:
+                    if move != confirmed[0]:
+                        print(f"opponent played {board.san(move)}")
+                    board.push(move)
             else:
                 print("waiting for opponent...")
-                move = reader.wait_for_move(board)
-                print(f"opponent played {board.san(move)}")
-                board.push(move)
+                moves = reader.wait_for_moves(board)
+                for move in moves:
+                    print(f"opponent played {board.san(move)}")
+                    board.push(move)
 
         print(f"game over: {board.result()} ({board.outcome().termination.name.lower()})")
 
