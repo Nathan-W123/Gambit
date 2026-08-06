@@ -49,7 +49,12 @@ def match_move(board: chess.Board, raw: dict[int, str | None]) -> chess.Move | N
     return seq[0] if seq else None
 
 
-def match_moves(board: chess.Board, raw: dict[int, str | None], max_plies: int = 1) -> list[chess.Move] | None:
+def match_moves(
+    board: chess.Board,
+    raw: dict[int, str | None],
+    max_plies: int = 1,
+    max_mismatches: int = 1,
+) -> list[chess.Move] | None:
     """Which legal move *sequence* (up to max_plies) leads from `board` to
     the placement in `raw`.
 
@@ -57,17 +62,36 @@ def match_moves(board: chess.Board, raw: dict[int, str | None], max_plies: int =
     fast opponent replies within one polling interval, so the first stable
     frame after our move is already two plies ahead and matches no single
     legal move. Breadth-first, so the shortest matching sequence wins.
+
+    A sequence whose result differs from `raw` on up to `max_mismatches`
+    squares is accepted when it is the *unique* best fit at its ply depth.
+    Sites decorate individual squares in ways calibration never saw -- the
+    red glow under a checked king being the canonical one -- and a single
+    decorated square must not stall recognition of an otherwise
+    unambiguous move. Ambiguity (two sequences fitting equally well)
+    rejects the frame rather than guessing.
     """
     frontier = [(board, [])]
     for _ in range(max_plies):
+        best: tuple[int, list[chess.Move]] | None = None
+        tied = False
         upcoming = []
         for position, seq in frontier:
             for move in position.legal_moves:
                 trial = position.copy(stack=False)
                 trial.push(move)
-                if board_placement(trial) == raw:
+                placement = board_placement(trial)
+                mismatches = sum(1 for sq in chess.SQUARES if placement[sq] != raw[sq])
+                if mismatches == 0:
                     return seq + [move]
+                if mismatches <= max_mismatches:
+                    if best is None or mismatches < best[0]:
+                        best, tied = (mismatches, seq + [move]), False
+                    elif mismatches == best[0]:
+                        tied = True
                 upcoming.append((trial, seq + [move]))
+        if best is not None and not tied:
+            return best[1]
         frontier = upcoming
     return None
 
@@ -107,6 +131,20 @@ class ScreenBoardReader:
             if raw != current and raw == previous:
                 moves = match_moves(board, raw, max_plies=max_plies)
                 if moves is not None:
+                    if self.verbose:
+                        trial = board.copy(stack=False)
+                        for move in moves:
+                            trial.push(move)
+                        final = board_placement(trial)
+                        overridden = [
+                            chess.square_name(sq) for sq in chess.SQUARES if final[sq] != raw[sq]
+                        ]
+                        if overridden:
+                            print(
+                                f"accepted {' '.join(m.uci() for m in moves)} despite "
+                                f"misread square(s): {', '.join(overridden)}",
+                                file=sys.stderr,
+                            )
                     return moves
                 # Stable but matching nothing: that is what a template
                 # misread looks like, so say which squares disagree.

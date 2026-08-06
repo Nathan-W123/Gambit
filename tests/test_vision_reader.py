@@ -108,3 +108,31 @@ def test_returns_none_for_a_placement_matching_no_legal_move():
     bogus[chess.E4] = "Q"  # a queen appearing out of nowhere is not a legal move
 
     assert match_move(prior, bogus) is None
+
+
+def test_tolerates_one_decorated_square_when_unambiguous():
+    """The canonical case: a checking move makes the site draw a glow under
+    the enemy king, and that square misreads. The move must still be
+    recognised when it is the only legal explanation of the rest."""
+    prior = chess.Board()
+    for san in ["e4", "e6", "d4", "d6", "Nc3", "b5"]:
+        prior.push_san(san)
+    after = prior.copy()
+    after.push_san("Bxb5+")
+
+    raw = board_placement(after)
+    raw[chess.E8] = None  # checked king misread under the glow
+
+    assert match_moves(prior, raw, max_plies=2) == [prior.parse_san("Bxb5+")]
+
+
+def test_rejects_a_mismatch_that_fits_two_moves_equally():
+    """If tolerating one bad square leaves two candidate moves equally
+    plausible, guessing would desync the game -- reject instead."""
+    prior = chess.Board()
+    raw = board_placement(prior)
+    # Erase the b1 knight only: both Na3 and Nc3 explain "b1 emptied" with
+    # one mismatched square each (their differing landing square).
+    raw[chess.B1] = None
+
+    assert match_moves(prior, raw, max_plies=1) is None
