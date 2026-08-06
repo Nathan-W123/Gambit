@@ -73,8 +73,8 @@ def templates(region) -> PieceTemplates:
 
 
 def test_captures_all_twelve_piece_types(templates):
-    real_pieces = {s for s in templates.templates if not s.startswith(".")}
-    assert real_pieces == set("PNBRQKpnbrqk")
+    assert set(templates.signatures) == set("PNBRQKpnbrqk")
+    assert set(templates.empties) == {0, 1}
 
 
 def test_classifies_an_unseen_position_correctly(templates, region):
@@ -96,3 +96,23 @@ def test_classifies_an_unseen_position_correctly(templates, region):
 def test_classify_before_calibration_raises():
     with pytest.raises(RuntimeError):
         PieceTemplates().classify(np.zeros((320, 320)), BoardRegion(0, 0, 320), 0, 0)
+
+
+def test_highlighted_squares_still_classify(templates, region):
+    """Regression: sites tint the last move's squares. A brightness shift on
+    a square must not flip its piece into reading as empty (as happened to
+    a pawn on a highlighted square) -- background subtraction plus
+    centring should shrug a uniform tint off.
+    """
+    board = chess.Board()
+    board.push_san("e4")
+    img = _render_board(board)
+
+    for square in [chess.E2, chess.E4]:  # the tinted from/to squares
+        file, rank = chess.square_file(square), chess.square_rank(square)
+        row, col = 7 - rank, file
+        img[row * SQUARE_PX : (row + 1) * SQUARE_PX, col * SQUARE_PX : (col + 1) * SQUARE_PX, :] += 35
+
+    gray = to_gray(img)
+    assert templates.classify(gray, region, 4, 1) is None  # e2 now empty
+    assert templates.classify(gray, region, 4, 3) == "P"  # e4 has the pawn
