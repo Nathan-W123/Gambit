@@ -12,12 +12,19 @@ comparing matters more than it looks. Raw templates averaged over pieces
 standing on light and dark squares get a muddy in-between background, and
 the resulting background mismatch against any real crop rivals the piece
 signal itself -- margins so thin that a site tinting a square (last-move
-highlight) flipped a pawn into reading as empty. With backgrounds
-subtracted on both sides, distances are dominated by actual glyph pixels,
-uniform tints wash out as a centred residual, and signatures collected on
-light and dark squares can be safely averaged together (the king and queen
-only appear once per colour at calibration, so their signature comes from
-a single square colour and still matches on the other).
+highlight) flipped a pawn into reading as empty.
+
+Signatures are also kept *per square colour* rather than averaged across
+the two, because a piece's contrast -- and therefore its signature's
+magnitude -- depends heavily on what it stands on (black pieces on dark
+squares are the faintest combination). An averaged signature matches
+neither colour's crops well, and worse, a piece type whose only sample
+happens to be low-contrast becomes a scale-matched attractor for *every*
+faint crop: on a real board, all black pieces on dark squares read as the
+black queen, whose lone calibration sample sits on dark d8. The king and
+queen, with one sample each, still fall back to their other-colour
+signature when needed -- an accepted residual risk, but no longer one that
+distorts every other piece.
 """
 
 from __future__ import annotations
@@ -57,7 +64,9 @@ def _parity(file: int, rank: int) -> int:
 
 @dataclass
 class PieceTemplates:
-    signatures: dict[str, np.ndarray] = field(default_factory=dict)  # symbol -> centred glyph
+    # symbol -> square parity -> centred glyph (parity key absent where the
+    # start position provides no sample, i.e. kings and queens)
+    signatures: dict[str, dict[int, np.ndarray]] = field(default_factory=dict)
     empties: dict[int, np.ndarray] = field(default_factory=dict)  # square parity -> raw background
 
     @classmethod
@@ -73,27 +82,34 @@ class PieceTemplates:
                 empty_acc[_parity(file, rank)].append(_crop_square(gray, region, file, rank))
         empties = {parity: np.mean(crops, axis=0) for parity, crops in empty_acc.items()}
 
-        buckets: dict[str, list[np.ndarray]] = {}
+        buckets: dict[tuple[str, int], list[np.ndarray]] = {}
         for square in chess.SQUARES:
             piece = board.piece_at(square)
             if piece is None:
                 continue
             file, rank = chess.square_file(square), chess.square_rank(square)
-            glyph = _crop_square(gray, region, file, rank) - empties[_parity(file, rank)]
-            buckets.setdefault(piece.symbol(), []).append(glyph - glyph.mean())
-        signatures = {sym: np.mean(glyphs, axis=0) for sym, glyphs in buckets.items()}
+            parity = _parity(file, rank)
+            glyph = _crop_square(gray, region, file, rank) - empties[parity]
+            buckets.setdefault((piece.symbol(), parity), []).append(glyph - glyph.mean())
+        signatures: dict[str, dict[int, np.ndarray]] = {}
+        for (symbol, parity), glyphs in buckets.items():
+            signatures.setdefault(symbol, {})[parity] = np.mean(glyphs, axis=0)
         return cls(signatures=signatures, empties=empties)
 
     def classify(self, gray: np.ndarray, region: BoardRegion, file: int, rank: int) -> str | None:
         """Return the piece symbol ('P', 'n', ...) at this square, or None if empty."""
         if not self.signatures or not self.empties:
             raise RuntimeError("no templates captured yet -- call capture_from_startpos first")
-        glyph = _crop_square(gray, region, file, rank) - self.empties[_parity(file, rank)]
+        parity = _parity(file, rank)
+        glyph = _crop_square(gray, region, file, rank) - self.empties[parity]
         glyph = glyph - glyph.mean()
         # An empty square's glyph is ~zero, so "empty" is simply the zero
         # signature competing on the same distance metric as the pieces.
         best_symbol, best_dist = None, float(np.sum(glyph**2))
-        for symbol, signature in self.signatures.items():
+        for symbol, by_parity in self.signatures.items():
+            signature = by_parity.get(parity)
+            if signature is None:  # king/queen seen only on the other colour
+                signature = next(iter(by_parity.values()))
             dist = float(np.sum((glyph - signature) ** 2))
             if dist < best_dist:
                 best_symbol, best_dist = symbol, dist

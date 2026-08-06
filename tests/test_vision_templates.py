@@ -39,12 +39,18 @@ def _render_square(symbol: str | None, light: bool) -> np.ndarray:
     any real chess set (a white piece stays light-coloured on both square
     colours) -- fill/edge colour here depend only on the piece's side, while
     only the background follows the square's own colour.
+
+    The inks are deliberately chosen close to one of the two backgrounds
+    (white fill near the light squares, black fill near the dark ones), the
+    way real piece sets are: a piece's contrast then differs sharply by
+    square colour, which is the property that made cross-colour-averaged
+    signatures misread every black piece standing on a dark square.
     """
     bg = 200.0 if light else 80.0
     out = np.full((SQUARE_PX, SQUARE_PX), bg)
     if symbol is not None:
         fill, edge = _glyph(symbol)
-        fill_ink, edge_ink = (250.0, 10.0) if symbol.isupper() else (10.0, 250.0)
+        fill_ink, edge_ink = (215.0, 30.0) if symbol.isupper() else (65.0, 235.0)
         out[fill] = fill_ink
         out[edge] = edge_ink
     return out
@@ -75,6 +81,10 @@ def templates(region) -> PieceTemplates:
 def test_captures_all_twelve_piece_types(templates):
     assert set(templates.signatures) == set("PNBRQKpnbrqk")
     assert set(templates.empties) == {0, 1}
+    for symbol in "PNBRpnbr":  # start position samples these on both colours
+        assert set(templates.signatures[symbol]) == {0, 1}
+    for symbol in "QKqk":  # one sample each -> one square colour only
+        assert len(templates.signatures[symbol]) == 1
 
 
 def test_classifies_an_unseen_position_correctly(templates, region):
