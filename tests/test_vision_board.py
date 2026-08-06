@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import chess
 import numpy as np
 
 from chessml.vision.board import BoardRegion, locate_board
@@ -18,6 +19,24 @@ def _to_rgb(gray: np.ndarray) -> np.ndarray:
     return np.stack([gray, gray, gray], axis=-1)
 
 
+def _startpos_board(cell: int, light: int = 220, dark: int = 60) -> np.ndarray:
+    """Checkerboard with round piece 'sprites' at the starting position --
+    the state locate_board actually runs against, and the one that broke
+    centre-of-square sampling (half the squares have a piece dead-centre).
+    """
+    img = _checkerboard(size=cell * 8, cell=cell).astype(np.float64)
+    yy, xx = np.mgrid[0:cell, 0:cell]
+    disc = (yy - cell / 2) ** 2 + (xx - cell / 2) ** 2 < (0.35 * cell) ** 2
+    for square in chess.SQUARES:
+        piece = chess.Board().piece_at(square)
+        if piece is None:
+            continue
+        row, col = 7 - chess.square_rank(square), chess.square_file(square)
+        tile = img[row * cell : (row + 1) * cell, col * cell : (col + 1) * cell]
+        tile[disc] = 245 if piece.color else 25
+    return img.astype(np.uint8)
+
+
 def test_locates_board_embedded_in_a_larger_screenshot():
     board_img = _checkerboard(size=320, cell=40)
     canvas = np.full((600, 900), 128, dtype=np.uint8)
@@ -30,6 +49,22 @@ def test_locates_board_embedded_in_a_larger_screenshot():
     assert abs(region.left - left) <= 12
     assert abs(region.top - top) <= 12
     assert abs(region.size - 320) <= 24
+
+
+def test_locates_board_with_pieces_at_the_starting_position():
+    """Regression: piece sprites sit dead-centre on 32 of 64 squares at
+    calibration time and must not drown out the checkerboard signal."""
+    board_img = _startpos_board(cell=40)
+    canvas = np.full((600, 900), 128, dtype=np.uint8)
+    top, left = 140, 300
+    canvas[top : top + 320, left : left + 320] = board_img
+
+    region = locate_board(_to_rgb(canvas))
+
+    assert region is not None
+    assert abs(region.left - left) <= 6
+    assert abs(region.top - top) <= 6
+    assert abs(region.size - 320) <= 12
 
 
 def test_returns_none_when_no_board_present():
