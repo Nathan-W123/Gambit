@@ -195,20 +195,45 @@ class ScreenBotRunner:
         time templates exist, White's first move is already on the board.
         The screen is then one legal ply from the start position -- find it
         and push it, and it is simply our turn.
+
+        A couple of misread squares must not abort the game before it
+        starts. Recognition is imperfect by nature here (see
+        vision/templates.py), every other consumer of it tolerates that,
+        and refusing to start is a far worse failure than beginning with a
+        square known to be misread -- the reader recovers as soon as the
+        piece moves or the highlight clears.
         """
-        for _ in range(3):  # a lone read can catch a mid-drag frame; retry before failing
+        start = board_placement(board)
+        worst: list[str] = []
+        for attempt in range(3):  # a lone read can catch a mid-drag frame
             raw = reader.raw_board()
-            if raw == board_placement(board):
+            diffs = [sq for sq in chess.SQUARES if raw[sq] != start[sq]]
+            if not diffs:
+                return
+            if len(diffs) <= 2:
+                print(
+                    "starting anyway despite misread square(s): "
+                    + ", ".join(
+                        f"{chess.square_name(sq)}:{start[sq] or '.'}->{raw[sq] or '.'}" for sq in diffs
+                    ),
+                    file=sys.stderr,
+                )
                 return
             moves = match_moves(board, raw, max_plies=1)
             if moves and board.turn != self.our_colour:
                 print(f"joined late -- opponent had already played {board.san(moves[0])}")
                 board.push(moves[0])
                 return
-            time.sleep(0.3)
+            worst = [
+                f"{chess.square_name(sq)}:{start[sq] or '.'}->{raw[sq] or '.'}" for sq in diffs
+            ]
+            if attempt < 2:
+                time.sleep(0.3)
         raise RuntimeError(
-            "the board is not at the starting position (and not one opponent move "
-            "past it) -- start a fresh game and rerun"
+            "the board is not at the starting position (and not one opponent move past "
+            f"it). {len(worst)} square(s) differ from a fresh board: {', '.join(worst[:12])}"
+            f"{', ...' if len(worst) > 12 else ''}. Start a fresh game and rerun; if the "
+            "board really is fresh, these are recognition errors worth reporting."
         )
 
     def run(self) -> None:

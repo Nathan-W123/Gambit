@@ -140,6 +140,21 @@ def test_detects_board_orientation_from_army_brightness(region):
     assert detect_flipped(np.rot90(startpos, 2).copy(), region) is True
 
 
+def test_flipped_board_reads_back_the_whole_start_position(region):
+    """Playing Black, every one of the 64 squares must map correctly --
+    a systematic flip error would show up here rather than as a stray
+    misread at the table."""
+    from chessml.vision.reader import board_placement, read_raw_board
+
+    flipped_img = np.rot90(_render_board(chess.Board()), 2).copy()
+    flipped_region = BoardRegion(region.left, region.top, region.size, flipped=True)
+    templates = PieceTemplates.capture_from_startpos(flipped_img, flipped_region)
+
+    raw = read_raw_board(flipped_img, flipped_region, templates)
+
+    assert raw == board_placement(chess.Board())
+
+
 def test_calibrates_and_classifies_on_a_flipped_board(region):
     """Playing as Black: the screen shows the board rotated 180 degrees and
     the region carries flipped=True. Calibration and classification must
