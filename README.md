@@ -227,6 +227,18 @@ input-delivery problem, and the causes are layered:
   something machine-wide (antivirus input protection, remote-desktop
   policy) is eating synthetic input.
 
+### Startup cost
+
+About 3.3 seconds, of which `import torch` alone is ~2.5s; locating and
+learning the board is only ~0.5s. Overlapping the two on a thread was
+measured *slower* (3.8s) because torch's import and the numpy-heavy board
+search fight over the GIL, so the code does not do that. `--continuous`
+keeps playing new games instead of exiting, which is what stops you paying
+this per game -- it waits for the board to return to a starting position,
+recalibrates (handling the board moving, resizing, or swapping sides), and
+plays on. The real fix for the 2.5s is the ONNX/OpenVINO item below, since
+ONNX Runtime loads far faster than torch.
+
 **Known limits:** under-promotion needs a manual click (only queen
 promotion is automated, since promotion-picker popups are site-specific and
 outside the calibrated board grid); calibration must happen at the starting

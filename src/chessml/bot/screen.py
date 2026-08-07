@@ -151,44 +151,60 @@ class MouseController:
         self._click(dest_x, dest_y)
 
 
+@dataclasses.dataclass
+class Calibration:
+    """Everything learned from one look at a board: where it is, which way
+    round it faces, and what its pieces look like."""
+
+    region: BoardRegion
+    templates: PieceTemplates
+    capture: ScreenCapture
+
+    @property
+    def our_colour(self) -> chess.Color:
+        """The bottom army is the viewer's, so a flipped board means Black."""
+        return chess.BLACK if self.region.flipped else chess.WHITE
+
+    def reader(self) -> ScreenBoardReader:
+        return ScreenBoardReader(region=self.region, templates=self.templates, capture=self.capture)
+
+
+def calibrate(capture: ScreenCapture | None = None, verbose: bool = True) -> Calibration | None:
+    """Locate, orient, and learn the board in one screenshot. None if no
+    board is on screen.
+
+    Kept free of torch so it stays usable (and testable) without loading a
+    model -- --continuous re-runs it between games, where the cost that
+    matters is the half-second here, not the model.
+    """
+    capture = capture or ScreenCapture()
+    shot = capture.grab()  # one screenshot for locate + orient + templates
+    region = locate_board(shot)
+    if region is None:
+        return None
+    region = dataclasses.replace(region, flipped=detect_flipped(shot, region))
+    if verbose:
+        print(f"found board at ({region.left}, {region.top}), {region.size}px; "
+              f"bottom army is {'black' if region.flipped else 'white'}")
+    return Calibration(region=region, templates=PieceTemplates.capture_from_startpos(shot, region), capture=capture)
+
+
 class ScreenBotRunner:
-    def __init__(self, engine: PolicyEngine, our_colour: chess.Color | None = None, temperature: float = 0.0, gesture: str = "click"):
+    def __init__(
+        self,
+        engine: PolicyEngine,
+        our_colour: chess.Color | None = None,
+        temperature: float = 0.0,
+        gesture: str = "click",
+        continuous: bool = False,
+    ):
         self.engine = engine
-        self.our_colour = our_colour  # None = read it off the board orientation
+        self.forced_colour = our_colour  # None = read it off the board orientation
         self.temperature = temperature
         self.gesture = gesture
+        self.continuous = continuous
 
-    def calibrate(self) -> tuple[BoardRegion, ScreenBoardReader]:
-        capture = ScreenCapture()
-        print("locating board on screen...")
-        shot = capture.grab()  # one screenshot for locate + orient + templates
-        region = locate_board(shot)
-        if region is None:
-            raise RuntimeError(
-                "couldn't find an 8x8 board on screen -- make sure it's fully visible, "
-                "not obscured, and try again"
-            )
-        print(f"found board at ({region.left}, {region.top}), {region.size}px")
-
-        flipped = detect_flipped(shot, region)
-        region = dataclasses.replace(region, flipped=flipped)
-        detected = chess.BLACK if flipped else chess.WHITE
-        if self.our_colour is None:
-            self.our_colour = detected
-            print(f"bottom army is {'black' if flipped else 'white'} -- playing as "
-                  f"{'black' if detected == chess.BLACK else 'white'}")
-        elif self.our_colour != detected:
-            print(
-                f"warning: board orientation suggests {'black' if detected == chess.BLACK else 'white'}, "
-                f"but --colour overrides it",
-                file=sys.stderr,
-            )
-
-        print("capturing piece templates from the starting position...")
-        templates = PieceTemplates.capture_from_startpos(shot, region)
-        return region, ScreenBoardReader(region=region, templates=templates, capture=capture)
-
-    def _catch_up(self, board: chess.Board, reader: ScreenBoardReader) -> None:
+    def _catch_up(self, board: chess.Board, reader: ScreenBoardReader, our_colour: chess.Color) -> None:
         """If the opponent moved while we were calibrating, adopt that move.
 
         Loading in as Black can lose the race with a fast opponent: by the
@@ -220,7 +236,7 @@ class ScreenBotRunner:
                 )
                 return
             moves = match_moves(board, raw, max_plies=1)
-            if moves and board.turn != self.our_colour:
+            if moves and board.turn != our_colour:
                 print(f"joined late -- opponent had already played {board.san(moves[0])}")
                 board.push(moves[0])
                 return
@@ -236,15 +252,62 @@ class ScreenBotRunner:
             "board really is fresh, these are recognition errors worth reporting."
         )
 
-    def run(self) -> None:
-        region, reader = self.calibrate()
-        mouse = MouseController(region)
+    def run(self, calibration: Calibration | None = None) -> None:
+        """Play one game, or games until interrupted with --continuous.
+
+        Each game calibrates afresh, which is what lets the board move,
+        resize, or change sides between games without a restart.
+        """
+        while True:
+            calib = calibration or calibrate()
+            calibration = None
+            if calib is None:
+                raise RuntimeError(
+                    "couldn't find an 8x8 board on screen -- make sure it's fully visible, "
+                    "not obscured, and try again"
+                )
+            self._play_game(calib)
+            if not self.continuous:
+                return
+            calibration = self._await_new_game(calib.capture)
+
+    def _await_new_game(self, capture: ScreenCapture) -> Calibration:
+        """Block until a board is showing a fresh starting position.
+
+        Recalibrating from scratch each game (rather than reusing the old
+        region) costs about half a second and handles the board moving,
+        resizing, or changing sides between games.
+        """
+        print("waiting for a new game (ctrl-c to stop)...")
+        start = board_placement(chess.Board())
+        while True:
+            calib = calibrate(capture, verbose=False)
+            if calib is not None:
+                raw = calib.reader().raw_board()
+                if sum(1 for sq in chess.SQUARES if raw[sq] != start[sq]) <= 2:
+                    print(f"new game: board at ({calib.region.left}, {calib.region.top}), "
+                          f"{calib.region.size}px; playing as "
+                          f"{'black' if calib.our_colour == chess.BLACK else 'white'}")
+                    return calib
+            time.sleep(0.5)
+
+    def _play_game(self, calib: Calibration) -> None:
+        reader = calib.reader()
+        mouse = MouseController(calib.region)
         board = chess.Board()
-        print(f"playing as {'white' if self.our_colour == chess.WHITE else 'black'} (ctrl-c to stop)")
-        self._catch_up(board, reader)
+
+        our_colour = calib.our_colour if self.forced_colour is None else self.forced_colour
+        if self.forced_colour is not None and self.forced_colour != calib.our_colour:
+            print(
+                f"warning: board orientation suggests "
+                f"{'black' if calib.our_colour == chess.BLACK else 'white'}, but --colour overrides it",
+                file=sys.stderr,
+            )
+        print(f"playing as {'white' if our_colour == chess.WHITE else 'black'} (ctrl-c to stop)")
+        self._catch_up(board, reader, our_colour)
 
         while not board.is_game_over(claim_draw=True):
-            if board.turn == self.our_colour:
+            if board.turn == our_colour:
                 choice = self.engine.choose(board, temperature=self.temperature)
                 print(f"ply {len(board.move_stack)}: {board.san(choice.move)} (p={choice.confidence:.2f})")
                 mouse.play(choice.move, self.gesture)
@@ -306,13 +369,25 @@ def main(argv=None) -> int:
                    help="look ahead with alpha-beta instead of playing the raw policy move")
     p.add_argument("--think-ms", type=float, default=400.0,
                    help="search time budget per move (with --search)")
+    p.add_argument("--continuous", action="store_true",
+                   help="keep playing new games instead of exiting after one")
     a = p.parse_args(argv)
 
+    # Startup is ~3.3s, ~2.5s of which is `import torch` itself. Running
+    # calibration on a thread to overlap with that import was measured
+    # *slower* (3.8s vs 3.3s) -- torch's import and the numpy-heavy board
+    # search contend for the GIL. The way to actually cut this is to stop
+    # importing torch at play time (ONNX Runtime loads far faster); until
+    # then, --continuous is what avoids paying it per game.
+    print("loading model...")
     engine = PolicyEngine.from_checkpoint(a.checkpoint, device=a.device)
     if a.search:
         engine = SearchEngine(engine, default_budget_ms=a.think_ms)
+
     our_colour = {"auto": None, "white": chess.WHITE, "black": chess.BLACK}[a.colour]
-    ScreenBotRunner(engine, our_colour, temperature=a.temperature, gesture=a.gesture).run()
+    ScreenBotRunner(
+        engine, our_colour, temperature=a.temperature, gesture=a.gesture, continuous=a.continuous
+    ).run()
     return 0
 
 
