@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 from chessml.vision.board import BoardRegion
+from chessml.vision.reader import board_placement
 from chessml.vision.templates import PieceTemplates, detect_flipped, to_gray
 
 SQUARE_PX = 40
@@ -85,6 +86,76 @@ def test_captures_all_twelve_piece_types(templates):
         # Kings and queens get their missing square colour synthesised from
         # the empties, so every piece covers both colours.
         assert set(templates.signatures[symbol]) == {0, 1}
+    # ...but the synthesised ones are flagged provisional, precisely
+    # because a synthesised queen lost to a real bishop in a live game.
+    assert templates.synthetic == {(s, p) for s in "QKqk" for p in (0, 1)} & templates.synthetic
+    assert all(sym in "QKqk" for sym, _ in templates.synthetic)
+
+
+def test_observing_replaces_a_provisional_signature_with_the_real_one():
+    """The live failure this fixes: the white queen calibrates only on d1
+    (light), so every dark square it visited read as a bishop. One
+    observation of a queen actually standing on a dark square must replace
+    the synthesised signature outright."""
+    region = BoardRegion(0, 0, SQUARE_PX * 8)
+    templates = PieceTemplates.capture_from_startpos(_render_board(chess.Board()), region)
+
+    dark_for_white_queen = [p for (s, p) in templates.synthetic if s == "Q"]
+    assert dark_for_white_queen, "the white queen should start with one provisional colour"
+    parity = dark_for_white_queen[0]
+
+    # d2, exactly where the live game's queen kept reading as a bishop.
+    board = chess.Board("rnb1kbnr/pppp1ppp/8/8/8/8/PPPQPPPP/RNB1KBNR w KQkq - 0 1")
+    assert board.piece_at(chess.D2).symbol() == "Q"
+    assert _parity_of(chess.D2) == parity, "d2 must be the queen's unseen square colour"
+
+    learned = templates.observe(to_gray(_render_board(board)), region, board_placement(board))
+
+    assert any(item.startswith("Q on") for item in learned)
+    assert ("Q", parity) not in templates.synthetic
+    assert templates.classify(to_gray(_render_board(board)), region,
+                              chess.square_file(chess.D2), chess.square_rank(chess.D2)) == "Q"
+
+
+def test_observing_skips_requested_squares():
+    """Sites light up the move just played; averaging that into a piece
+    teaches the highlight rather than the piece, so those squares are
+    excluded -- including from filling in a provisional signature."""
+    region = BoardRegion(0, 0, SQUARE_PX * 8)
+    templates = PieceTemplates.capture_from_startpos(_render_board(chess.Board()), region)
+    parity = _parity_of(chess.D2)
+    assert ("Q", parity) in templates.synthetic
+
+    board = chess.Board("rnb1kbnr/pppp1ppp/8/8/8/8/PPPQPPPP/RNB1KBNR w KQkq - 0 1")
+    learned = templates.observe(to_gray(_render_board(board)), region, board_placement(board),
+                                skip={chess.D2})
+
+    assert not any(item.startswith("Q on") for item in learned)
+    assert ("Q", parity) in templates.synthetic, "a skipped square must teach nothing"
+
+
+def _parity_of(square: int) -> int:
+    return (chess.square_file(square) + chess.square_rank(square)) % 2
+
+
+def test_repeated_observation_keeps_templates_usable():
+    """Averaging must not drift the templates into uselessness over a game."""
+    region = BoardRegion(0, 0, SQUARE_PX * 8)
+    templates = PieceTemplates.capture_from_startpos(_render_board(chess.Board()), region)
+
+    board = chess.Board()
+    for san in ["e4", "e5", "Nf3", "Nc6", "Bb5", "a6", "Ba4", "Nf6", "O-O", "Be7"]:
+        board.push_san(san)
+        templates.observe(to_gray(_render_board(board)), region, board_placement(board))
+
+    gray = to_gray(_render_board(board))
+    mismatches = [
+        chess.square_name(sq)
+        for sq in chess.SQUARES
+        if templates.classify(gray, region, chess.square_file(sq), chess.square_rank(sq))
+        != (board.piece_at(sq).symbol() if board.piece_at(sq) else None)
+    ]
+    assert not mismatches, mismatches
 
 
 def test_king_on_opposite_coloured_square_classifies(templates, region):

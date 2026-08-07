@@ -291,6 +291,19 @@ class ScreenBotRunner:
                     return calib
             time.sleep(0.5)
 
+    @staticmethod
+    def _learn(reader: ScreenBoardReader, board: chess.Board, last: chess.Move) -> None:
+        """Teach the templates from the position now on screen.
+
+        The squares of the move just played are excluded: sites light them
+        up, and averaging a highlight into a piece's template teaches the
+        highlight rather than the piece.
+        """
+        try:
+            reader.learn_from(board, skip={last.from_square, last.to_square})
+        except Exception as exc:  # refinement is an optimisation, never fatal
+            print(f"template refinement skipped: {exc!r}", file=sys.stderr)
+
     def _play_game(self, calib: Calibration) -> None:
         reader = calib.reader()
         mouse = MouseController(calib.region)
@@ -346,12 +359,14 @@ class ScreenBotRunner:
                     if move != confirmed[0]:
                         print(f"opponent played {board.san(move)}")
                     board.push(move)
+                self._learn(reader, board, confirmed[-1])
             else:
                 print("waiting for opponent...")
                 moves = reader.wait_for_moves(board)
                 for move in moves:
                     print(f"opponent played {board.san(move)}")
                     board.push(move)
+                self._learn(reader, board, moves[-1])
 
         print(f"game over: {board.result()} ({board.outcome().termination.name.lower()})")
 

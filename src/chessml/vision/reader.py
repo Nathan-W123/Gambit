@@ -22,7 +22,7 @@ import numpy as np
 
 from .board import BoardRegion
 from .capture import ScreenCapture
-from .templates import PieceTemplates, to_gray
+from .templates import PieceTemplates, to_gray  # noqa: F401  (to_gray re-exported)
 
 
 def read_raw_board(rgb: np.ndarray, region: BoardRegion, templates: PieceTemplates) -> dict[int, str | None]:
@@ -119,10 +119,27 @@ class ScreenBoardReader:
     capture: ScreenCapture
     verbose: bool = True
 
-    def raw_board(self) -> dict[int, str | None]:
+    def _grab(self) -> tuple[np.ndarray, BoardRegion]:
         rgb = self.capture.grab((self.region.left, self.region.top, self.region.size, self.region.size))
-        local = BoardRegion(left=0, top=0, size=self.region.size, flipped=self.region.flipped)
+        return rgb, BoardRegion(left=0, top=0, size=self.region.size, flipped=self.region.flipped)
+
+    def raw_board(self) -> dict[int, str | None]:
+        rgb, local = self._grab()
         return read_raw_board(rgb, local, self.templates)
+
+    def learn_from(self, board: chess.Board, skip: set | None = None) -> list[str]:
+        """Refine the templates against a position known to be correct.
+
+        Costs one screen grab, taken while it is the opponent's turn
+        anyway. See PieceTemplates.observe for why this matters more than
+        it sounds: calibration only ever sees each piece on the square
+        colours the starting position happens to put it on.
+        """
+        rgb, local = self._grab()
+        learned = self.templates.observe(to_gray(rgb), local, board_placement(board), skip=skip)
+        if learned and self.verbose:
+            print(f"learned real templates for: {', '.join(learned)}", file=sys.stderr)
+        return learned
 
     def wait_for_moves(self, board: chess.Board, timeout_s: float = 3600, poll_s: float = 0.08, max_plies: int = 1, prefer: chess.Move | None = None, max_mismatches: int = 1) -> list[chess.Move]:
         """Block until the screen shows the result of a legal move sequence

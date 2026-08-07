@@ -110,12 +110,19 @@ def detect_flipped(rgb: np.ndarray, region: BoardRegion) -> bool:
     return army_brightness([6, 7]) < army_brightness([0, 1])
 
 
+MAX_SAMPLES = 16  # cap so templates keep adapting instead of freezing
+
+
 @dataclass
 class PieceTemplates:
-    # symbol -> square parity -> centred glyph (parity key absent where the
-    # start position provides no sample, i.e. kings and queens)
+    # symbol -> square parity -> centred glyph. Parity 0 is a dark square
+    # (a1), parity 1 light (h1).
     signatures: dict[str, dict[int, np.ndarray]] = field(default_factory=dict)
     empties: dict[int, np.ndarray] = field(default_factory=dict)  # square parity -> raw background
+    # (symbol, parity) pairs the start position never showed, currently
+    # filled by synthesis and replaced outright by the first real sighting.
+    synthetic: set = field(default_factory=set)
+    counts: dict = field(default_factory=dict)  # (symbol, parity) -> samples averaged in
 
     @classmethod
     def capture_from_startpos(cls, rgb: np.ndarray, region: BoardRegion) -> "PieceTemplates":
@@ -140,24 +147,70 @@ class PieceTemplates:
             glyph = _crop_square(gray, region, file, rank) - empties[parity]
             buckets.setdefault((piece.symbol(), parity), []).append(glyph - glyph.mean())
         signatures: dict[str, dict[int, np.ndarray]] = {}
+        counts: dict = {}
         for (symbol, parity), glyphs in buckets.items():
             signatures.setdefault(symbol, {})[parity] = np.mean(glyphs, axis=0)
+            counts[(symbol, parity)] = len(glyphs)
 
         # Kings and queens appear on one square colour only, and a raw
         # cross-colour fallback carries the wrong contrast scale -- live, a
         # king on a dark square lost to the knight's correctly-faint dark
-        # signature. The missing signature can be synthesised *exactly*: an
-        # opaque piece's crop is background-independent over its own pixels
-        # and equals the background elsewhere, so
+        # signature. Synthesis gets closer: an opaque piece's crop is
+        # background-independent over its own pixels and equals the
+        # background elsewhere, so
         #   glyph_on_q = glyph_on_p + (empty_p - empty_q)
-        # holds pixel-for-pixel (up to antialiased edges).
+        # holds pixel-for-pixel away from antialiased edges. Closer is not
+        # good enough on its own, though -- live, a synthesised white queen
+        # lost to the bishop's *real* sample on every dark square it
+        # visited. So these are marked provisional and `observe` replaces
+        # them with the real thing the first time one is actually seen.
+        synthetic = set()
         for symbol, by_parity in signatures.items():
             for parity in (0, 1):
                 if parity not in by_parity:
                     other = 1 - parity
                     synth = by_parity[other] + (empties[other] - empties[parity])
                     by_parity[parity] = synth - synth.mean()
-        return cls(signatures=signatures, empties=empties)
+                    synthetic.add((symbol, parity))
+        return cls(signatures=signatures, empties=empties, synthetic=synthetic, counts=counts)
+
+    def observe(self, gray: np.ndarray, region: BoardRegion, placement: dict, skip: set | None = None) -> list[str]:
+        """Learn from a position already known to be correct.
+
+        The bot tracks the true game state, so after every confirmed move
+        it knows exactly what stands on all 64 squares -- which is a
+        supply of perfectly labelled training data that calibration's one
+        look at the starting position cannot match. This is what finally
+        fixes pieces the start position shows on only one square colour:
+        the first time the white queen genuinely stands on a dark square,
+        its provisional synthesised signature is replaced by the real one.
+
+        `skip` should hold the squares of the move just played, whose
+        last-move highlight would otherwise be averaged into the piece
+        itself. Returns a description of any provisional signature made
+        real, for logging.
+        """
+        skip = skip or set()
+        learned = []
+        for square, symbol in placement.items():
+            if symbol is None or square in skip:
+                continue
+            file, rank = chess.square_file(square), chess.square_rank(square)
+            parity = _parity(file, rank)
+            glyph = _crop_square(gray, region, file, rank) - self.empties[parity]
+            glyph = glyph - glyph.mean()
+
+            key = (symbol, parity)
+            if key in self.synthetic:
+                self.signatures[symbol][parity] = glyph
+                self.synthetic.discard(key)
+                self.counts[key] = 1
+                learned.append(f"{symbol} on {'light' if parity else 'dark'}")
+            else:
+                n = min(self.counts.get(key, 1), MAX_SAMPLES)
+                self.signatures[symbol][parity] = (self.signatures[symbol][parity] * n + glyph) / (n + 1)
+                self.counts[key] = n + 1
+        return learned
 
     def classify(self, gray: np.ndarray, region: BoardRegion, file: int, rank: int) -> str | None:
         """Return the piece symbol ('P', 'n', ...) at this square, or None if empty.

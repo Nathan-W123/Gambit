@@ -218,7 +218,15 @@ How it works, and what it can and can't know from pixels alone, is in
 - **Piece recognition** (`vision/templates.py`) is calibrated on the fly:
   the first screenshot is assumed to be the starting position, so a
   template for each of the 12 piece types is cropped straight from it
-  rather than shipped as per-site image assets.
+  rather than shipped as per-site image assets. It then keeps learning
+  during the game -- the tracked game state says what stands on all 64
+  squares, which is perfectly labelled data that one look at the starting
+  position cannot match. That is what covers pieces the start position
+  only ever shows on one square colour: kings and queens. Their missing
+  square colour starts as a synthesised guess and is replaced the first
+  time one is really seen there, because the guess is not good enough --
+  live, a synthesised white queen read as a bishop on every dark square
+  it visited.
 - **Move detection** (`vision/reader.py`) recovers castling, en passant, and
   promotion the same way the rest of this project avoids reinventing chess
   rules: compare the newly observed piece placement against every legal
