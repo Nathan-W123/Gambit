@@ -36,6 +36,14 @@ def pick_device(preference: str = "auto") -> torch.device:
     return torch.device("cpu")
 
 
+def resume_epoch(step: int, steps_per_epoch: int) -> int:
+    """Which epoch a resumed run should start on, given how many steps it
+    has already taken. Whole completed epochs are behind it."""
+    if steps_per_epoch <= 0:
+        return 0
+    return step // steps_per_epoch
+
+
 def evaluate(model: ChessNet, loader: DataLoader, device: torch.device, max_batches: int = 0) -> dict:
     model.eval()
     totals = {"policy": 0.0, "value": 0.0, "top1": 0.0, "n": 0}
@@ -89,7 +97,15 @@ def train(args) -> None:
         blob = torch.load(args.resume, map_location=device, weights_only=False)
         model.load_state_dict(blob["state_dict"])
         opt.load_state_dict(blob["optimizer"])
-        step, start_epoch = blob.get("step", 0), blob.get("epoch", 0)
+        step = blob.get("step", 0)
+
+        # Derived from steps, not from the stored epoch number: a
+        # checkpoint records the epoch it was written *during*, which does
+        # not say whether that epoch finished. A completed epoch 0 stores
+        # epoch=0, so trusting it would silently repeat the epoch just
+        # done -- and overrun the LR schedule by a whole epoch's steps,
+        # which OneCycleLR turns into a hard error.
+        start_epoch = resume_epoch(step, len(train_loader))
 
         # OneCycleLR fixes its horizon at construction, so restoring its state
         # would pin the resumed run to the *old* total_steps and overrun the
@@ -101,9 +117,14 @@ def train(args) -> None:
             warnings.filterwarnings("ignore", message=r".*before `optimizer\.step\(\)`.*")
             for _ in range(min(step, sched.total_steps - 1)):
                 sched.step()
+        if start_epoch >= args.epochs:
+            raise SystemExit(
+                f"{args.resume} has already finished {start_epoch} epoch(s); "
+                f"--epochs {args.epochs} leaves nothing to do. Raise --epochs."
+            )
         print(
             f"resumed from {args.resume} at epoch {start_epoch}, step {step} "
-            f"(lr {sched.get_last_lr()[0]:.2e})",
+            f"(lr {sched.get_last_lr()[0]:.2e}); training through epoch {args.epochs - 1}",
             flush=True,
         )
 

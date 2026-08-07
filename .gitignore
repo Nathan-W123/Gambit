@@ -30,3 +30,6 @@ checkpoints/
 
 # learned board templates
 templates/
+
+# training logs
+logs/
