@@ -23,3 +23,7 @@ checkpoints/
 .DS_Store
 .idea/
 .vscode/
+
+# exported inference graphs
+*.onnx
+*.onnx.data

@@ -24,7 +24,7 @@ from pathlib import Path
 import chess
 import requests
 
-from ..engine import PolicyEngine, budget_ms
+from ..base import NetEngine, budget_ms, load_engine
 from ..search import SearchEngine
 
 BASE_URL = "https://lichess.org"
@@ -87,7 +87,7 @@ class BotRunner:
     def __init__(
         self,
         client: LichessClient,
-        engine: PolicyEngine,
+        engine: NetEngine,
         allowed_users: set[str] | None = None,
         speeds: set[str] | None = None,
     ):
@@ -213,7 +213,7 @@ def main(argv=None) -> int:
     if not a.checkpoint:
         p.error("play requires a checkpoint path")
 
-    engine = PolicyEngine.from_checkpoint(a.checkpoint, device=a.device, temperature=a.temperature)
+    engine = load_engine(a.checkpoint, device=a.device, temperature=a.temperature)
     if a.search:
         engine = SearchEngine(engine)
     allowed = {u.strip() for u in a.only_from.split(",") if u.strip()} or None

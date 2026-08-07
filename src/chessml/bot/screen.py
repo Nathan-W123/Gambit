@@ -26,7 +26,7 @@ from pathlib import Path
 
 import chess
 
-from ..engine import PolicyEngine
+from ..base import NetEngine, load_engine
 from ..search import SearchEngine
 from ..vision.board import BoardRegion, locate_board
 from ..vision.capture import ScreenCapture
@@ -192,7 +192,7 @@ def calibrate(capture: ScreenCapture | None = None, verbose: bool = True) -> Cal
 class ScreenBotRunner:
     def __init__(
         self,
-        engine: PolicyEngine,
+        engine: NetEngine,
         our_colour: chess.Color | None = None,
         temperature: float = 0.0,
         gesture: str = "click",
@@ -373,14 +373,13 @@ def main(argv=None) -> int:
                    help="keep playing new games instead of exiting after one")
     a = p.parse_args(argv)
 
-    # Startup is ~3.3s, ~2.5s of which is `import torch` itself. Running
-    # calibration on a thread to overlap with that import was measured
-    # *slower* (3.8s vs 3.3s) -- torch's import and the numpy-heavy board
-    # search contend for the GIL. The way to actually cut this is to stop
-    # importing torch at play time (ONNX Runtime loads far faster); until
-    # then, --continuous is what avoids paying it per game.
+    # Startup is ~3.3s with a .pt checkpoint, ~2.5s of which is `import
+    # torch` itself. Running calibration on a thread to overlap with that
+    # import was measured *slower* (3.8s) -- torch's import and the
+    # numpy-heavy board search contend for the GIL. Pass an exported .onnx
+    # instead and torch is never imported at all (see tools/export_onnx.py).
     print("loading model...")
-    engine = PolicyEngine.from_checkpoint(a.checkpoint, device=a.device)
+    engine = load_engine(a.checkpoint, device=a.device)
     if a.search:
         engine = SearchEngine(engine, default_budget_ms=a.think_ms)
 

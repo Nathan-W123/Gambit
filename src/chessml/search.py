@@ -40,8 +40,8 @@ import chess
 import chess.polyglot
 import numpy as np
 
+from .base import MoveChoice, NetEngine
 from .encoding import encode_position, legal_move_indices
-from .engine import MoveChoice, PolicyEngine
 
 # Comfortably outside the value head's [-1, 1] range, so any mate score
 # beats any evaluation. Mate scores carry their distance from the root so
@@ -102,7 +102,7 @@ class SearchEngine:
 
     def __init__(
         self,
-        policy: PolicyEngine,
+        policy: NetEngine,
         widths: Sequence[int] = DEFAULT_WIDTHS,
         max_depth: int = 6,
         default_budget_ms: float = 400.0,

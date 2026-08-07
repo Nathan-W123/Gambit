@@ -53,6 +53,37 @@ legal move list and keeps the original move objects.
 **Illegal moves** are masked out before the softmax, not merely down-weighted,
 so even an untrained net cannot emit an illegal move.
 
+## Faster inference (ONNX)
+
+Export the checkpoint once and every consumer gets faster. Both bots pick
+the backend from the file suffix, so pass the `.onnx` instead of the `.pt`:
+
+```bash
+pip install -e ".[onnx]"
+python tools/export_onnx.py checkpoints/latest.pt --check
+python -m chessml.bot.screen checkpoints/latest.onnx --search
+```
+
+Measured with the 6×128 checkpoint on this machine:
+
+| | torch | onnx |
+| --- | ---: | ---: |
+| one position | 2.93 ms | **1.02 ms** |
+| batch of 10 | 1.43 ms/pos | **0.56 ms/pos** |
+| search depth in 600 ms | 2 | **3** |
+| startup, cold | 3.14 s | **0.75 s** |
+
+The startup number is the reason `chessml.base` exists and holds
+everything backend-independent: `import torch` alone is ~2.5s, so anything
+the ONNX path touches has to avoid importing it, transitively included. A
+test asserts exactly that, because a stray import anywhere in the chain
+would undo it silently.
+
+`--check` compares the exported graph against the torch model before you
+trust it (agreement is ~5e-6 here). The exporter is told to keep weights
+inside the `.onnx` rather than beside it in a sidecar `.onnx.data`, which
+loads fine in place and breaks the moment the file is copied on its own.
+
 ## Search
 
 `src/chessml/search.py` wraps the net in alpha-beta so it stops playing on

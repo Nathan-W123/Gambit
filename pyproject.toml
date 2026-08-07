@@ -18,6 +18,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 vision = ["mss>=9.0.1", "pyautogui>=0.9.54"]
+onnx = ["onnxruntime>=1.17", "onnx>=1.16", "onnxscript>=0.1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
