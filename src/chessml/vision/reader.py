@@ -141,18 +141,32 @@ class ScreenBoardReader:
             print(f"learned real templates for: {', '.join(learned)}", file=sys.stderr)
         return learned
 
-    def wait_for_moves(self, board: chess.Board, timeout_s: float = 3600, poll_s: float = 0.08, max_plies: int = 1, prefer: chess.Move | None = None, max_mismatches: int = 1) -> list[chess.Move]:
+    def wait_for_moves(self, board: chess.Board, timeout_s: float = 3600, poll_s: float = 0.08, max_plies: int = 1, prefer: chess.Move | None = None, max_mismatches: int = 1, stall_widen_s: float = 8.0) -> list[chess.Move]:
         """Block until the screen shows the result of a legal move sequence
         (up to max_plies) from `board`, and return that sequence. Used both
         for the opponent's moves and to confirm our own gestures landed --
         the latter with max_plies=2, because a fast opponent can reply
         before we ever see our own move alone on the board.
         """
-        deadline = time.monotonic() + timeout_s
+        started = time.monotonic()
+        deadline = started + timeout_s
         current = board_placement(board)
         previous: dict[int, str | None] | None = None
         reported: dict[int, str | None] | None = None
+        tolerance = max_mismatches
         while time.monotonic() < deadline:
+            # Widen what counts as a match the longer nothing does. A
+            # position the reader gets several squares wrong would
+            # otherwise stall the game forever, waiting for a clean read
+            # that is never coming -- better to accept the best legal
+            # explanation and carry on, since a wrong guess is corrected by
+            # the next move that fails to fit.
+            stalled_for = time.monotonic() - started
+            widened = max_mismatches + min(int(stalled_for // stall_widen_s), 3)
+            if widened != tolerance:
+                tolerance = widened
+                print(f"nothing matched for {stalled_for:.0f}s -- allowing up to "
+                      f"{tolerance} misread squares", file=sys.stderr)
             raw = self.raw_board()
             # Only act on a placement seen on two consecutive polls. A single
             # frame can be a mid-drag or mid-animation state, and if such a
@@ -162,7 +176,7 @@ class ScreenBoardReader:
             # as if the opponent had already replied. Real positions persist
             # across polls; artifacts don't.
             if raw != current and raw == previous:
-                moves = match_moves(board, raw, max_plies=max_plies, prefer=prefer, max_mismatches=max_mismatches)
+                moves = match_moves(board, raw, max_plies=max_plies, prefer=prefer, max_mismatches=tolerance)
                 if moves is not None:
                     if self.verbose:
                         trial = board.copy(stack=False)

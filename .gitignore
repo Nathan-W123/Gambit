@@ -27,3 +27,6 @@ checkpoints/
 # exported inference graphs
 *.onnx
 *.onnx.data
+
+# learned board templates
+templates/

@@ -138,6 +138,73 @@ def _parity_of(square: int) -> int:
     return (chess.square_file(square) + chess.square_rank(square)) % 2
 
 
+def test_learning_a_bare_square_fixes_a_piece_like_artifact_on_it():
+    """The live failure: playing Black, d8 sat on the bottom screen row
+    where sites draw file letters. Once the queen left, that label was
+    exposed on a square calibration had only ever seen occupied -- and
+    since "empty" is only ever measured on the middle ranks, which carry
+    no labels, it read as a pawn for the rest of the game.
+
+    The artifact here is a faint piece-shaped mark, which is the case that
+    actually bites: anything resembling a glyph beats a blank hypothesis.
+    """
+    region = BoardRegion(0, 0, SQUARE_PX * 8)
+    templates = PieceTemplates.capture_from_startpos(_render_board(chess.Board()), region)
+
+    board = chess.Board()
+    for san in ["e4", "e5", "Qh5", "Nc6"]:  # the white queen vacates d1
+        board.push_san(san)
+
+    img = _render_board(board)
+    row, col = 7 - 0, 3  # d1
+    tile = img[row * SQUARE_PX : (row + 1) * SQUARE_PX, col * SQUARE_PX : (col + 1) * SQUARE_PX, :]
+    bg = tile.mean()
+    fill, edge = _glyph("R")  # a decoration shaped like a rook, at low contrast
+    tile[fill] = bg + 0.55 * (215.0 - bg)
+    tile[edge] = bg + 0.55 * (30.0 - bg)
+    gray = to_gray(img)
+
+    assert templates.classify(gray, region, 3, 0) is not None, "fixture no longer misreads"
+
+    templates.observe(gray, region, board_placement(board))
+
+    assert templates.classify(gray, region, 3, 0) is None
+    assert chess.D1 in templates.bare
+
+
+def test_templates_round_trip_through_a_file(tmp_path):
+    region = BoardRegion(0, 0, SQUARE_PX * 8)
+    templates = PieceTemplates.capture_from_startpos(_render_board(chess.Board()), region)
+    board = chess.Board()
+    board.push_san("e4")
+    templates.observe(to_gray(_render_board(board)), region, board_placement(board))
+
+    path = tmp_path / "board.npz"
+    templates.save(path)
+    restored = PieceTemplates.load(path)
+
+    assert set(restored.signatures) == set(templates.signatures)
+    assert restored.synthetic == templates.synthetic
+    assert set(restored.bare) == set(templates.bare)
+    gray = to_gray(_render_board(board))
+    assert restored.agrees_with(gray, region, board_placement(board)) == 0
+
+
+def test_agrees_with_counts_disagreements():
+    """The check that decides whether a saved file describes the board on
+    screen or some other site's theme."""
+    region = BoardRegion(0, 0, SQUARE_PX * 8)
+    templates = PieceTemplates.capture_from_startpos(_render_board(chess.Board()), region)
+    start = board_placement(chess.Board())
+    gray = to_gray(_render_board(chess.Board()))
+
+    assert templates.agrees_with(gray, region, start) == 0
+
+    lying = dict(start)
+    lying[chess.E4] = "Q"  # claim a piece on an empty square
+    assert templates.agrees_with(gray, region, lying) == 1
+
+
 def test_repeated_observation_keeps_templates_usable():
     """Averaging must not drift the templates into uselessness over a game."""
     region = BoardRegion(0, 0, SQUARE_PX * 8)

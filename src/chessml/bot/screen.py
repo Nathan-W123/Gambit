@@ -31,7 +31,7 @@ from ..search import SearchEngine
 from ..vision.board import BoardRegion, locate_board
 from ..vision.capture import ScreenCapture
 from ..vision.reader import ScreenBoardReader, board_placement, match_moves
-from ..vision.templates import PieceTemplates, detect_flipped
+from ..vision.templates import PieceTemplates, detect_flipped, to_gray
 
 
 class MouseController:
@@ -169,7 +169,7 @@ class Calibration:
         return ScreenBoardReader(region=self.region, templates=self.templates, capture=self.capture)
 
 
-def calibrate(capture: ScreenCapture | None = None, verbose: bool = True) -> Calibration | None:
+def calibrate(capture: ScreenCapture | None = None, verbose: bool = True, templates_path: Path | None = None) -> Calibration | None:
     """Locate, orient, and learn the board in one screenshot. None if no
     board is on screen.
 
@@ -186,7 +186,31 @@ def calibrate(capture: ScreenCapture | None = None, verbose: bool = True) -> Cal
     if verbose:
         print(f"found board at ({region.left}, {region.top}), {region.size}px; "
               f"bottom army is {'black' if region.flipped else 'white'}")
-    return Calibration(region=region, templates=PieceTemplates.capture_from_startpos(shot, region), capture=capture)
+
+    templates = None
+    if templates_path is not None and Path(templates_path).exists():
+        # Saved templates carry what a single look at the start position
+        # cannot: pieces on both square colours, and what the edge squares
+        # look like bare. They are theme-specific though, so they are only
+        # trusted if they actually read the board now on screen.
+        try:
+            saved = PieceTemplates.load(templates_path)
+            local = dataclasses.replace(region, left=0, top=0)
+            crop = shot[region.top : region.top + region.size, region.left : region.left + region.size]
+            wrong = saved.agrees_with(to_gray(crop), local, board_placement(chess.Board()))
+            if wrong <= 2:
+                if verbose:
+                    print(f"reusing learned templates from {templates_path}")
+                templates = saved
+            elif verbose:
+                print(f"ignoring {templates_path}: it misreads {wrong} squares of a fresh board",
+                      file=sys.stderr)
+        except Exception as exc:
+            print(f"couldn't load {templates_path}: {exc!r}", file=sys.stderr)
+
+    if templates is None:
+        templates = PieceTemplates.capture_from_startpos(shot, region)
+    return Calibration(region=region, templates=templates, capture=capture)
 
 
 class ScreenBotRunner:
@@ -197,12 +221,14 @@ class ScreenBotRunner:
         temperature: float = 0.0,
         gesture: str = "click",
         continuous: bool = False,
+        templates_path: Path | None = None,
     ):
         self.engine = engine
         self.forced_colour = our_colour  # None = read it off the board orientation
         self.temperature = temperature
         self.gesture = gesture
         self.continuous = continuous
+        self.templates_path = templates_path
 
     def _catch_up(self, board: chess.Board, reader: ScreenBoardReader, our_colour: chess.Color) -> None:
         """If the opponent moved while we were calibrating, adopt that move.
@@ -259,17 +285,31 @@ class ScreenBotRunner:
         resize, or change sides between games without a restart.
         """
         while True:
-            calib = calibration or calibrate()
+            calib = calibration or calibrate(templates_path=self.templates_path)
             calibration = None
             if calib is None:
                 raise RuntimeError(
                     "couldn't find an 8x8 board on screen -- make sure it's fully visible, "
                     "not obscured, and try again"
                 )
-            self._play_game(calib)
+            try:
+                self._play_game(calib)
+            finally:
+                self._save_templates(calib)
             if not self.continuous:
                 return
             calibration = self._await_new_game(calib.capture)
+
+    def _save_templates(self, calib: Calibration) -> None:
+        """Persist what this game taught, including on ctrl-c -- a game
+        interrupted halfway has still learned most of what it saw."""
+        if self.templates_path is None:
+            return
+        try:
+            calib.templates.save(self.templates_path)
+            print(f"saved learned templates to {self.templates_path}")
+        except Exception as exc:
+            print(f"couldn't save templates: {exc!r}", file=sys.stderr)
 
     def _await_new_game(self, capture: ScreenCapture) -> Calibration:
         """Block until a board is showing a fresh starting position.
@@ -386,6 +426,10 @@ def main(argv=None) -> int:
                    help="search time budget per move (with --search)")
     p.add_argument("--continuous", action="store_true",
                    help="keep playing new games instead of exiting after one")
+    p.add_argument("--templates", type=Path, default=Path("templates/board.npz"),
+                   help="where to keep what the reader learns about this board's pieces")
+    p.add_argument("--no-templates", action="store_true",
+                   help="do not load or save learned templates")
     a = p.parse_args(argv)
 
     # Startup is ~3.3s with a .pt checkpoint, ~2.5s of which is `import
@@ -400,7 +444,12 @@ def main(argv=None) -> int:
 
     our_colour = {"auto": None, "white": chess.WHITE, "black": chess.BLACK}[a.colour]
     ScreenBotRunner(
-        engine, our_colour, temperature=a.temperature, gesture=a.gesture, continuous=a.continuous
+        engine,
+        our_colour,
+        temperature=a.temperature,
+        gesture=a.gesture,
+        continuous=a.continuous,
+        templates_path=None if a.no_templates else a.templates,
     ).run()
     return 0
 

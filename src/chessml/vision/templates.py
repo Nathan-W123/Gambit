@@ -30,6 +30,7 @@ distorts every other piece.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import chess
 import numpy as np
@@ -123,6 +124,14 @@ class PieceTemplates:
     # filled by synthesis and replaced outright by the first real sighting.
     synthetic: set = field(default_factory=set)
     counts: dict = field(default_factory=dict)  # (symbol, parity) -> samples averaged in
+    # What each specific square looks like bare, learned as squares empty
+    # out during play. Squares are not interchangeable: sites draw file and
+    # rank coordinates into the edge squares, and calibration can only
+    # measure "empty" on the middle ranks (the only empty squares at the
+    # start position), which have no coordinates on them. Live, a queen
+    # leaving d8 exposed a coordinate letter and the square read as a pawn
+    # for the rest of the game.
+    bare: dict = field(default_factory=dict)  # square -> centred bare crop
 
     @classmethod
     def capture_from_startpos(cls, rgb: np.ndarray, region: BoardRegion) -> "PieceTemplates":
@@ -174,6 +183,53 @@ class PieceTemplates:
                     synthetic.add((symbol, parity))
         return cls(signatures=signatures, empties=empties, synthetic=synthetic, counts=counts)
 
+    def save(self, path) -> None:
+        """Persist everything learned, so a later session starts knowing
+        this board's piece set and its coordinate-labelled edge squares
+        rather than relearning them mid-game."""
+        blob = {"__size__": np.array([TEMPLATE_SIZE])}
+        for symbol, by_parity in self.signatures.items():
+            for parity, signature in by_parity.items():
+                blob[f"sig|{symbol}|{parity}"] = signature
+        for parity, empty in self.empties.items():
+            blob[f"empty|{parity}"] = empty
+        for square, crop in self.bare.items():
+            blob[f"bare|{square}"] = crop
+        blob["__synthetic__"] = np.array([f"{s}|{p}" for s, p in sorted(self.synthetic)], dtype=object)
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(path, **blob)
+
+    @classmethod
+    def load(cls, path) -> "PieceTemplates":
+        with np.load(path, allow_pickle=True) as blob:
+            if int(blob["__size__"][0]) != TEMPLATE_SIZE:
+                raise ValueError("template file was written at a different resolution")
+            signatures: dict[str, dict[int, np.ndarray]] = {}
+            empties, bare = {}, {}
+            for key in blob.files:
+                parts = key.split("|")
+                if parts[0] == "sig":
+                    signatures.setdefault(parts[1], {})[int(parts[2])] = blob[key]
+                elif parts[0] == "empty":
+                    empties[int(parts[1])] = blob[key]
+                elif parts[0] == "bare":
+                    bare[int(parts[1])] = blob[key]
+            synthetic = {
+                (item.split("|")[0], int(item.split("|")[1]))
+                for item in blob["__synthetic__"].tolist()
+            }
+        return cls(signatures=signatures, empties=empties, synthetic=synthetic, bare=bare)
+
+    def agrees_with(self, gray: np.ndarray, region: BoardRegion, placement: dict) -> int:
+        """How many squares this template set reads differently from
+        `placement` -- the check that decides whether a loaded file
+        actually describes the board now on screen."""
+        wrong = 0
+        for square, symbol in placement.items():
+            got = self.classify(gray, region, chess.square_file(square), chess.square_rank(square))
+            wrong += got != symbol
+        return wrong
+
     def observe(self, gray: np.ndarray, region: BoardRegion, placement: dict, skip: set | None = None) -> list[str]:
         """Learn from a position already known to be correct.
 
@@ -193,9 +249,23 @@ class PieceTemplates:
         skip = skip or set()
         learned = []
         for square, symbol in placement.items():
-            if symbol is None or square in skip:
+            if square in skip:
                 continue
             file, rank = chess.square_file(square), chess.square_rank(square)
+            if symbol is None:
+                # What this exact square looks like with nothing on it,
+                # coordinate labels and all.
+                crop = _crop_square(gray, region, file, rank)
+                seen = self.bare.get(square)
+                key = ("", square)
+                if seen is None:
+                    self.bare[square] = crop - crop.mean()
+                    self.counts[key] = 1
+                else:
+                    n = min(self.counts.get(key, 1), MAX_SAMPLES)
+                    self.bare[square] = (seen * n + (crop - crop.mean())) / (n + 1)
+                    self.counts[key] = n + 1
+                continue
             parity = _parity(file, rank)
             glyph = _crop_square(gray, region, file, rank) - self.empties[parity]
             glyph = glyph - glyph.mean()
@@ -229,15 +299,23 @@ class PieceTemplates:
         if not self.signatures or not self.empties:
             raise RuntimeError("no templates captured yet -- call capture_from_startpos first")
         parity = _parity(file, rank)
+        bare = self.bare.get(chess.square(file, rank))
         best_symbol, best_dist = None, float("inf")
         empty_best = float("inf")
         for dy in (-1, 0, 1):
             for dx in (-1, 0, 1):
-                glyph = _crop_square(gray, region, file, rank, dx, dy) - self.empties[parity]
+                crop = _crop_square(gray, region, file, rank, dx, dy)
+                glyph = crop - self.empties[parity]
                 glyph = glyph - glyph.mean()
-                # An empty square's glyph is ~zero, so "empty" is simply the
-                # zero signature competing on the same distance metric.
-                empty_best = min(empty_best, float(np.sum(glyph**2)))
+                # The empty hypothesis is measured against what this exact
+                # square looks like bare, once that has been seen. Until
+                # then it falls back to "the glyph is ~zero", which is
+                # right only for squares carrying no coordinate label.
+                if bare is not None:
+                    centred = crop - crop.mean()
+                    empty_best = min(empty_best, float(np.sum((centred - bare) ** 2)))
+                else:
+                    empty_best = min(empty_best, float(np.sum(glyph**2)))
                 for symbol, by_parity in self.signatures.items():
                     signature = by_parity.get(parity)
                     if signature is None:  # pre-synthesis templates; defensive
