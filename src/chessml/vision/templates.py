@@ -44,14 +44,24 @@ def to_gray(rgb: np.ndarray) -> np.ndarray:
     return rgb[:, :, 0] * 0.299 + rgb[:, :, 1] * 0.587 + rgb[:, :, 2] * 0.114
 
 
+_RESIZE_INDICES: dict = {}
+
+
 def _resize(img: np.ndarray, size: int) -> np.ndarray:
-    """Nearest-neighbour resize -- no PIL/scipy dependency for one small array."""
+    """Nearest-neighbour resize -- no PIL/scipy dependency for one small
+    array. Index arrays are cached by shape: a board read does hundreds of
+    these and they are nearly all the same handful of shapes."""
     h, w = img.shape
     if h == 0 or w == 0:
         return np.zeros((size, size), dtype=np.float64)
-    rows = (np.arange(size) * h / size).astype(int).clip(0, h - 1)
-    cols = (np.arange(size) * w / size).astype(int).clip(0, w - 1)
-    return img[rows][:, cols]
+    key = (h, w, size)
+    indices = _RESIZE_INDICES.get(key)
+    if indices is None:
+        rows = (np.arange(size) * h / size).astype(int).clip(0, h - 1)
+        cols = (np.arange(size) * w / size).astype(int).clip(0, w - 1)
+        indices = (rows[:, None], cols[None, :])
+        _RESIZE_INDICES[key] = indices
+    return img[indices]
 
 
 def _crop_square(gray: np.ndarray, region: BoardRegion, file: int, rank: int, dx: int = 0, dy: int = 0) -> np.ndarray:
@@ -208,6 +218,15 @@ def detect_flipped(rgb: np.ndarray, region: BoardRegion) -> bool:
 
 MAX_SAMPLES = 16  # cap so templates keep adapting instead of freezing
 
+# Alignment offsets tried per square. Squares land on fractional pixel
+# boundaries (a board's size is rarely a multiple of 8), so a signature
+# sampled on one square meets crops on another shifted by up to a pixel --
+# enough to lose the faintest piece/square combinations. The diagonals
+# earn their ~80% extra cost: dropping to a cross broke recovery from a
+# board shifted a pixel in both axes at once, which is precisely what
+# fractional square boundaries produce.
+_OFFSETS = tuple((dx, dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1))
+
 
 @dataclass
 class PieceTemplates:
@@ -227,6 +246,26 @@ class PieceTemplates:
     # leaving d8 exposed a coordinate letter and the square read as a pawn
     # for the rest of the game.
     bare: dict = field(default_factory=dict)  # square -> centred bare crop
+    # parity -> (symbols, stacked signatures, their squared norms). Every
+    # poll classifies 64 squares, so the per-call numpy overhead of
+    # comparing signatures one at a time dominated the whole move loop.
+    _stacks: dict = field(default_factory=dict, repr=False, compare=False)
+
+    def _stacked(self, parity: int):
+        cached = self._stacks.get(parity)
+        if cached is not None:
+            return cached
+        symbols = sorted(self.signatures)
+        rows = []
+        for symbol in symbols:
+            by_parity = self.signatures[symbol]
+            signature = by_parity.get(parity)
+            if signature is None:  # pre-synthesis templates; defensive
+                signature = next(iter(by_parity.values()))
+            rows.append(signature.ravel())
+        stack = np.stack(rows)
+        self._stacks[parity] = (symbols, stack, (stack * stack).sum(axis=1))
+        return self._stacks[parity]
 
     @classmethod
     def capture_from_startpos(cls, rgb: np.ndarray, region: BoardRegion) -> "PieceTemplates":
@@ -375,6 +414,7 @@ class PieceTemplates:
                 n = min(self.counts.get(key, 1), MAX_SAMPLES)
                 self.signatures[symbol][parity] = (self.signatures[symbol][parity] * n + glyph) / (n + 1)
                 self.counts[key] = n + 1
+        self._stacks.clear()  # signatures moved; the stacked copies are stale
         return learned
 
     def classify(self, gray: np.ndarray, region: BoardRegion, file: int, rank: int) -> str | None:
@@ -394,28 +434,32 @@ class PieceTemplates:
         if not self.signatures or not self.empties:
             raise RuntimeError("no templates captured yet -- call capture_from_startpos first")
         parity = _parity(file, rank)
+        crops = np.stack([
+            _crop_square(gray, region, file, rank, dx, dy).ravel() for dx, dy in _OFFSETS
+        ])
+        glyphs = crops - self.empties[parity].ravel()[None, :]
+        glyphs -= glyphs.mean(axis=1, keepdims=True)
+
+        # All nine alignments against all twelve signatures in one matmul.
+        # Written out rather than looping because this runs 64 times per
+        # poll: ||g - a*s||^2 expanded, with `a` the bounded gain from
+        # _projection_distance.
+        symbols, stack, norms = self._stacked(parity)
+        dots = glyphs @ stack.T
+        gains = np.clip(dots / (norms[None, :] + 1e-9), 0.5, 1.5)
+        distances = (glyphs * glyphs).sum(axis=1)[:, None] - 2 * gains * dots + gains * gains * norms[None, :]
+        offset, index = np.unravel_index(int(distances.argmin()), distances.shape)
+        best_symbol, best_dist = symbols[index], float(distances[offset, index])
+
+        # The empty hypothesis is measured against what this exact square
+        # looks like bare, once that has been seen. Until then it falls
+        # back to "the glyph is ~zero", which is right only for squares
+        # carrying no coordinate label.
         bare = self.bare.get(chess.square(file, rank))
-        best_symbol, best_dist = None, float("inf")
-        empty_best = float("inf")
-        for dy in (-1, 0, 1):
-            for dx in (-1, 0, 1):
-                crop = _crop_square(gray, region, file, rank, dx, dy)
-                glyph = crop - self.empties[parity]
-                glyph = glyph - glyph.mean()
-                # The empty hypothesis is measured against what this exact
-                # square looks like bare, once that has been seen. Until
-                # then it falls back to "the glyph is ~zero", which is
-                # right only for squares carrying no coordinate label.
-                if bare is not None:
-                    centred = crop - crop.mean()
-                    empty_best = min(empty_best, float(np.sum((centred - bare) ** 2)))
-                else:
-                    empty_best = min(empty_best, float(np.sum(glyph**2)))
-                for symbol, by_parity in self.signatures.items():
-                    signature = by_parity.get(parity)
-                    if signature is None:  # pre-synthesis templates; defensive
-                        signature = next(iter(by_parity.values()))
-                    dist = _projection_distance(glyph, signature)
-                    if dist < best_dist:
-                        best_symbol, best_dist = symbol, dist
+        if bare is not None:
+            centred = crops - crops.mean(axis=1, keepdims=True)
+            residual = centred - bare.ravel()[None, :]
+            empty_best = float((residual * residual).sum(axis=1).min())
+        else:
+            empty_best = float((glyphs * glyphs).sum(axis=1).min())
         return None if empty_best <= best_dist else best_symbol

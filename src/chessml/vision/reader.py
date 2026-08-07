@@ -141,7 +141,7 @@ class ScreenBoardReader:
             print(f"learned real templates for: {', '.join(learned)}", file=sys.stderr)
         return learned
 
-    def wait_for_moves(self, board: chess.Board, timeout_s: float = 3600, poll_s: float = 0.08, max_plies: int = 1, prefer: chess.Move | None = None, max_mismatches: int = 1, stall_widen_s: float = 8.0) -> list[chess.Move]:
+    def wait_for_moves(self, board: chess.Board, timeout_s: float = 3600, poll_s: float = 0.03, max_plies: int = 1, prefer: chess.Move | None = None, max_mismatches: int = 1, stall_widen_s: float = 8.0) -> list[chess.Move]:
         """Block until the screen shows the result of a legal move sequence
         (up to max_plies) from `board`, and return that sequence. Used both
         for the opponent's moves and to confirm our own gestures landed --
@@ -175,6 +175,17 @@ class ScreenBoardReader:
             # trusting it desyncs the tracked board -- the bot then plays on
             # as if the opponent had already replied. Real positions persist
             # across polls; artifacts don't.
+            # Our own move needs no stability check: we know what we
+            # played, so a frame showing exactly that position is the move
+            # having landed, not a transient. A mid-gesture frame shows the
+            # piece gone from its origin and not yet arrived, which matches
+            # nothing. Skipping the second poll saves a poll interval plus
+            # a board read on every move we make.
+            if prefer is not None and raw != current:
+                confident = match_moves(board, raw, max_plies=max_plies, prefer=prefer, max_mismatches=0)
+                if confident and confident[0] == prefer:
+                    return confident
+
             if raw != current and raw == previous:
                 moves = match_moves(board, raw, max_plies=max_plies, prefer=prefer, max_mismatches=tolerance)
                 if moves is not None:

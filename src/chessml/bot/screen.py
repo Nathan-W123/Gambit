@@ -58,6 +58,7 @@ class MouseController:
         self.region = region
         self.click_delay_s = click_delay_s
         self.settle_s = settle_s
+        self._parked_at: tuple | None = None
 
     def _wait_for_idle_cursor(self, timeout_s: float = 3.0) -> None:
         """Block until the physical mouse has been still for settle_s.
@@ -72,8 +73,15 @@ class MouseController:
             return
         import pyautogui
 
+        # Nothing has touched the mouse if it is still exactly where we
+        # parked it, and waiting out a settle period in that case is pure
+        # cost on every move of every game.
+        here = pyautogui.position()
+        if self._parked_at is not None and tuple(here) == self._parked_at:
+            return
+
         deadline = time.monotonic() + timeout_s
-        last = pyautogui.position()
+        last = here
         still_since = time.monotonic()
         while time.monotonic() < deadline:
             time.sleep(0.03)
@@ -97,6 +105,7 @@ class MouseController:
             x = max(0, self.region.left - 60)
         y = min(self.region.top + self.region.size // 2, screen_h - 1)
         pyautogui.moveTo(x, y)
+        self._parked_at = tuple(pyautogui.position())
 
     def _click(self, x: int, y: int) -> None:
         """Explicit press-hold-release rather than pyautogui.click(): an
@@ -395,8 +404,9 @@ class ScreenBotRunner:
 
         while not board.is_game_over(claim_draw=True):
             if board.turn == our_colour:
+                started = time.perf_counter()
                 choice = self.engine.choose(board, temperature=self.temperature)
-                print(f"ply {len(board.move_stack)}: {board.san(choice.move)} (p={choice.confidence:.2f})")
+                thought_ms = (time.perf_counter() - started) * 1000
                 mouse.play(choice.move, self.gesture)
                 try:
                     # max_plies=2: a fast opponent can reply within one
@@ -423,6 +433,14 @@ class ScreenBotRunner:
                             "which (see README, 'When moves don't register')."
                         ) from None
                     self.gesture = other
+                # Timings, because "why is it losing on time" is answered by
+                # the split between thinking and everything else.
+                elapsed_ms = (time.perf_counter() - started) * 1000
+                print(
+                    f"ply {len(board.move_stack)}: {board.san(choice.move)} "
+                    f"(p={choice.confidence:.2f}, think {thought_ms:.0f}ms, "
+                    f"total {elapsed_ms:.0f}ms)"
+                )
                 if confirmed[0] != choice.move:
                     print(
                         f"warning: screen shows {board.san(confirmed[0])}, not the requested move -- "
@@ -456,8 +474,9 @@ def main(argv=None) -> int:
     p.add_argument("--device", default="cpu")
     p.add_argument("--search", action="store_true",
                    help="look ahead with alpha-beta instead of playing the raw policy move")
-    p.add_argument("--think-ms", type=float, default=400.0,
-                   help="search time budget per move (with --search)")
+    p.add_argument("--think-ms", type=float, default=250.0,
+                   help="search time budget per move (with --search). Reading the board and "
+                        "moving the mouse cost ~250ms on top of this, so budget accordingly")
     p.add_argument("--continuous", action="store_true",
                    help="keep playing new games instead of exiting after one")
     p.add_argument("--templates", type=Path, default=Path("templates/board.npz"),

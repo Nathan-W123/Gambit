@@ -247,6 +247,27 @@ too -- if White's first move is already on the board, the bot recognises
 the position as one legal ply past the start, adopts that move, and plays
 on from its own turn.
 
+### Where a move's time goes
+
+Every move prints its own timing (`think 240ms, total 470ms`), because
+"why is it losing on time" is answered by the split. Reading the board is
+the cost that is easy to miss: it happens on every poll, twice per move at
+minimum, and it started out at 133ms per read on a 600px board. Now ~16ms:
+
+- classifying a square compares 9 alignments against 12 signatures, which
+  was 108 separate small numpy calls; it is now one matmul per square
+- resize index arrays are cached by shape, since a read does hundreds of
+  resizes in a handful of shapes
+- confirming *our own* move takes a single frame rather than two matching
+  ones -- we know what we played, so a frame showing exactly that is the
+  move landing, not a transient
+- the settle-the-mouse wait is skipped when the cursor is still where the
+  bot parked it, which means nothing has touched it
+
+That leaves thinking as the dominant term, which is the right place for
+the time to go. `--think-ms` defaults to 250; budget roughly 250ms of
+overhead on top of it when picking a value for a time control.
+
 ### When moves don't register
 
 The cursor gliding to the right squares while the board ignores it is an
