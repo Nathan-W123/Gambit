@@ -31,7 +31,18 @@ from ..search import SearchEngine
 from ..vision.board import BoardRegion, locate_board
 from ..vision.capture import ScreenCapture
 from ..vision.reader import ScreenBoardReader, board_placement, match_moves
-from ..vision.templates import PieceTemplates, detect_flipped, to_gray
+from ..vision.templates import (
+    PieceTemplates,
+    detect_flipped,
+    refine_to_startpos,
+    startpos_alignment,
+    to_gray,
+)
+
+# Below this, the grid does not line up with a starting position: pieces
+# are bleeding into the ranks that ought to be bare. A correctly aligned
+# board scores far above it, so this only rejects genuinely bad grids.
+MIN_ALIGNMENT = 3.0
 
 
 class MouseController:
@@ -182,10 +193,29 @@ def calibrate(capture: ScreenCapture | None = None, verbose: bool = True, templa
     region = locate_board(shot)
     if region is None:
         return None
+    # Board location scores a checkerboard, which tolerates a grid a few
+    # percent too large; recognition does not. Snap onto the true grid
+    # using the start position's known empty middle ranks before anything
+    # reads a square -- a stretched grid put rooks on rank 3 and fooled the
+    # orientation check along with it.
+    gray = to_gray(shot)
+    region = refine_to_startpos(gray, region)
+    alignment = startpos_alignment(gray, region)
+    if alignment < MIN_ALIGNMENT:
+        if verbose:
+            print(
+                f"found an 8x8 grid at ({region.left}, {region.top}) {region.size}px, but it does "
+                f"not line up with a board in the starting position (score {alignment:.1f} < "
+                f"{MIN_ALIGNMENT}). Is the game already under way, or the board partly covered?",
+                file=sys.stderr,
+            )
+        return None
+
     region = dataclasses.replace(region, flipped=detect_flipped(shot, region))
     if verbose:
-        print(f"found board at ({region.left}, {region.top}), {region.size}px; "
-              f"bottom army is {'black' if region.flipped else 'white'}")
+        print(f"found board at ({region.left}, {region.top}), {region.size}px "
+              f"(alignment {alignment:.1f}); bottom army is "
+              f"{'black' if region.flipped else 'white'}")
 
     templates = None
     if templates_path is not None and Path(templates_path).exists():
@@ -294,8 +324,12 @@ class ScreenBotRunner:
                 )
             try:
                 self._play_game(calib)
-            finally:
+            except KeyboardInterrupt:
+                # Interrupted mid-game: what it learned up to here is still
+                # good, unlike what a failed calibration would have taught.
                 self._save_templates(calib)
+                raise
+            self._save_templates(calib)
             if not self.continuous:
                 return
             calibration = self._await_new_game(calib.capture)

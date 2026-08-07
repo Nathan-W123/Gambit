@@ -79,6 +79,101 @@ def _projection_distance(glyph: np.ndarray, signature: np.ndarray) -> float:
     return float(np.sum((glyph - gain * signature) ** 2))
 
 
+class _Integral:
+    """Summed-area tables, so any cell's standard deviation is O(1).
+
+    Refinement scores thousands of candidate grids, each needing the
+    variance of all 64 cells. Slicing those out in Python costs seconds;
+    from integral images the whole 8x8 grid is a handful of vectorised
+    lookups.
+    """
+
+    def __init__(self, gray: np.ndarray):
+        g = np.asarray(gray, dtype=np.float64)
+        self.shape = g.shape
+        self.total = np.zeros((g.shape[0] + 1, g.shape[1] + 1))
+        self.total_sq = np.zeros_like(self.total)
+        self.total[1:, 1:] = g.cumsum(0).cumsum(1)
+        self.total_sq[1:, 1:] = (g * g).cumsum(0).cumsum(1)
+
+    def cell_stds(self, region: BoardRegion) -> np.ndarray | None:
+        """Standard deviation of every cell, shape (8, 8) by screen row and
+        column -- alignment scoring predates knowing the orientation."""
+        h, w = self.shape
+        if region.left < 0 or region.top < 0 or region.left + region.size > w or region.top + region.size > h:
+            return None
+        s = region.size / 8
+        ys = (region.top + np.arange(9) * s).astype(int)
+        xs = (region.left + np.arange(9) * s).astype(int)
+        y0, y1 = ys[:-1][:, None], ys[1:][:, None]
+        x0, x1 = xs[:-1][None, :], xs[1:][None, :]
+        area = (y1 - y0) * (x1 - x0)
+        if np.any(area <= 0):
+            return None
+
+        def rect(table: np.ndarray) -> np.ndarray:
+            return table[y1, x1] - table[y0, x1] - table[y1, x0] + table[y0, x0]
+
+        mean = rect(self.total) / area
+        mean_sq = rect(self.total_sq) / area
+        return np.sqrt(np.maximum(mean_sq - mean * mean, 0.0))
+
+
+def _alignment(integral: _Integral, region: BoardRegion) -> float:
+    stds = integral.cell_stds(region)
+    if stds is None:
+        return -1.0
+    return float(stds[[0, 1, 6, 7]].mean()) / (float(stds[2:6].mean()) + 1.0)
+
+
+def startpos_alignment(gray: np.ndarray, region: BoardRegion) -> float:
+    """How well this grid lines up with a board in the starting position.
+
+    Uses the one thing known for certain at calibration time: the middle
+    four ranks are bare and the outer two on each side are full. A correct
+    grid therefore has near-uniform middle cells and busy outer ones. A
+    grid that is offset or the wrong size bleeds pieces into the middle
+    cells, which shows up immediately as variance where there should be
+    none. Independent of piece appearance, board theme, and orientation.
+    """
+    return _alignment(_Integral(gray), region)
+
+
+def refine_to_startpos(gray: np.ndarray, region: BoardRegion, window: int = 24, size_window: int = 48) -> BoardRegion:
+    """Nudge a located region onto the board's true grid.
+
+    Board location scores a checkerboard, which stays high while the grid
+    is a few percent too large -- the samples still land on the right
+    squares. Recognition is far less forgiving: a 3% oversize is ~2.5px of
+    drift per square, twenty by the far edge, which is enough to slide a
+    back-rank piece into the cell above it. Live, that produced a start
+    position read with rooks and knights on rank 3.
+
+    The window has to cover what location can get wrong -- tens of pixels
+    in both position and size -- which is a quarter of a million candidate
+    grids at step 1. Two things make it affordable: integral images, so
+    each candidate's 64 cell variances are a handful of vectorised lookups
+    rather than 64 array slices, and a coarse pass at step 4 before the
+    step-1 pass, which cuts the count by ~300x. Both are needed; either
+    alone still takes seconds.
+    """
+    integral = _Integral(gray)
+
+    def sweep(around: BoardRegion, span: int, size_span: int, step: int) -> BoardRegion:
+        best = (_alignment(integral, around), around)
+        for size in range(around.size - size_span, around.size + size_span + 1, step):
+            for top in range(around.top - span, around.top + span + 1, step):
+                for left in range(around.left - span, around.left + span + 1, step):
+                    candidate = BoardRegion(left=left, top=top, size=size, flipped=around.flipped)
+                    score = _alignment(integral, candidate)
+                    if score > best[0]:
+                        best = (score, candidate)
+        return best[1]
+
+    coarse = sweep(region, window, size_window, step=4)
+    return sweep(coarse, 4, 4, step=1)
+
+
 def detect_flipped(rgb: np.ndarray, region: BoardRegion) -> bool:
     """True if the board is shown from Black's point of view.
 
