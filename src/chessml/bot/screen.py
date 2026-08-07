@@ -27,6 +27,7 @@ from pathlib import Path
 import chess
 
 from ..base import NetEngine, load_engine
+from ..perf import disable_power_throttling
 from ..search import SearchEngine
 from ..vision.board import BoardRegion, locate_board
 from ..vision.capture import ScreenCapture
@@ -490,6 +491,11 @@ def main(argv=None) -> int:
     # import was measured *slower* (3.8s) -- torch's import and the
     # numpy-heavy board search contend for the GIL. Pass an exported .onnx
     # instead and torch is never imported at all (see tools/export_onnx.py).
+    # This bot's window is background by definition -- you are looking at
+    # the board, not at it -- which is exactly what Windows throttles to
+    # efficiency cores. Thinking time is the clock here, so opt out.
+    disable_power_throttling()
+
     print("loading model...")
     engine = load_engine(a.checkpoint, device=a.device)
     if a.search:

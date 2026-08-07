@@ -24,6 +24,7 @@ from torch.utils.data import DataLoader
 
 from .data.dataset import ShardDataset, split_dataset
 from .model import ChessNet, ModelConfig, save_checkpoint
+from .perf import disable_power_throttling
 
 
 def pick_device(preference: str = "auto") -> torch.device:
@@ -68,7 +69,14 @@ def evaluate(model: ChessNet, loader: DataLoader, device: torch.device, max_batc
 
 def train(args) -> None:
     device = pick_device(args.device)
-    print(f"device: {device}", flush=True)
+    # Long runs live in a background window, which Windows throttles to
+    # efficiency cores -- measured here as 48 pos/s against 274.
+    throttling_off = disable_power_throttling()
+    print(
+        f"device: {device}"
+        + ("  (power throttling disabled)" if throttling_off else ""),
+        flush=True,
+    )
 
     dataset = ShardDataset(args.shard_dir)
     train_set, val_set = split_dataset(dataset, args.val_fraction)

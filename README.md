@@ -179,6 +179,27 @@ streaming ~1.5 GB of archive. Requiring only *one* player ≥2400 keeps more
 games but fewer usable positions per game (you would only learn from the strong
 side), which works out worse per byte: 391 MB vs 293 MB per million positions.
 
+### Windows throttles background windows
+
+Worth knowing before blaming the model: Windows 11 applies EcoQoS power
+throttling to processes whose console window sits in the background,
+capping them to efficiency cores at reduced clock. A resumed training run
+measured **48 positions/second** that way and **274** with it turned off —
+28 hours per epoch against 5. `chessml.perf` opts out, and both the
+trainer and the screen bot call it at startup (the bot's window is
+background by definition while you are looking at the board).
+
+Two things make it easy to misdiagnose. Raising the process priority class
+does *not* clear it — EcoQoS is set through `SetProcessInformation`, not
+through scheduling priority — so the obvious fix half-works and misleads.
+And WMI's `CurrentClockSpeed` reports the CPU's base clock rather than its
+live frequency, so it reads 1400 MHz against a 3800 MHz maximum whether
+throttled or not. What actually shows it is process CPU-time against
+wall-time: the throttled trainer was using 0.66 of 22 cores.
+
+Setting Windows' Power mode to *Best performance* addresses the same thing
+at the source, and outlasts any one process.
+
 ### Why not train locally
 
 Measured on this CPU: **~180 positions/second**. A 20M-position epoch would take
