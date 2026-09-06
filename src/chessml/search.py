@@ -149,12 +149,29 @@ class SearchEngine:
         if len(cache) > self.cache_size:
             cache.clear()  # a plain flush beats tracking recency at this size
 
+    def _evict_evaluations(self) -> None:
+        """Flush the priors and values caches together.
+
+        They are keyed by the same hash and `_priors_and_value` reads one
+        expecting the other to agree. `_value_of` writes only `_values`,
+        so it overflows first -- and clearing it alone used to leave
+        `_priors` entries whose partner was gone, which surfaced live as
+        `KeyError(<zobrist hash>)` killing a game thread mid-game.
+        """
+        if len(self._values) > self.cache_size or len(self._priors) > self.cache_size:
+            self._values.clear()
+            self._priors.clear()
+
     def _priors_and_value(self, board: chess.Board, moves: list[chess.Move]) -> tuple[np.ndarray, float]:
         """Softmax priors over `moves` (in order) plus the position's value."""
         key = chess.polyglot.zobrist_hash(board)
         cached = self._priors.get(key)
-        if cached is not None and len(cached) == len(moves):
-            return cached, self._values[key]
+        cached_value = self._values.get(key)
+        # Both must be present: a half-populated pair means recomputing,
+        # never raising. Losing a cache hit costs one forward pass; raising
+        # here kills the game thread and forfeits on time.
+        if cached is not None and cached_value is not None and len(cached) == len(moves):
+            return cached, cached_value
 
         logits, value = self.policy.evaluate(board)
         self.evaluations += 1
@@ -164,7 +181,7 @@ class SearchEngine:
         priors = np.exp(shifted)
         priors /= priors.sum()
 
-        self._evict(self._priors)
+        self._evict_evaluations()
         self._priors[key] = priors
         self._values[key] = float(value)
         return priors, float(value)
@@ -176,7 +193,7 @@ class SearchEngine:
             return cached
         _, value = self.policy.evaluate(board)
         self.evaluations += 1
-        self._evict(self._values)
+        self._evict_evaluations()
         self._values[key] = float(value)
         return float(value)
 
@@ -252,7 +269,7 @@ class SearchEngine:
         if pending:
             _, values = self.policy.evaluate_batch(np.stack(encoded))
             self.evaluations += len(pending)
-            self._evict(self._values)
+            self._evict_evaluations()
             for i, key, value in zip(pending, keys, values):
                 self._values[key] = float(value)
                 scores[i] = -float(value)

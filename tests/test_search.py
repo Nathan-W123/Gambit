@@ -193,3 +193,48 @@ def test_batched_frontier_matches_unbatched_evaluation(policy):
     _, batched = policy.evaluate_many(boards)
 
     assert batched == pytest.approx(singles, abs=1e-4)
+
+
+# -- cache coherence ------------------------------------------------------
+#
+# The two evaluation caches are keyed by the same zobrist hash and read as
+# a pair. They used to be evicted separately, so the smaller one could be
+# flushed while the other kept its entries -- and the next paired read did
+# an unguarded lookup into the flushed dict. Live, that raised
+# KeyError(<hash>), killed the game thread, and lost the game on time.
+
+
+def test_recomputes_rather_than_raising_when_the_caches_diverge(policy):
+    engine = SearchEngine(policy, warmup=False)
+    board = chess.Board()
+    moves = list(board.legal_moves)
+    engine._priors_and_value(board, moves)
+    engine._values.clear()  # exactly the state the old eviction produced
+
+    priors, value = engine._priors_and_value(board, moves)
+
+    assert len(priors) == len(moves)
+    assert isinstance(value, float)
+
+
+def test_every_cached_prior_keeps_its_value(policy):
+    """The invariant the crash violated, driven through the real path."""
+    engine = SearchEngine(policy, cache_size=4, warmup=False)
+    board = chess.Board()
+    engine._priors_and_value(board, list(board.legal_moves))
+    for move in list(board.legal_moves)[:12]:
+        child = board.copy()
+        child.push(move)
+        engine._value_of(child)
+
+    assert set(engine._priors) <= set(engine._values)
+
+
+def test_a_cache_smaller_than_the_tree_does_not_break_a_search(policy):
+    """End-to-end: eviction must fire mid-search without killing it."""
+    engine = SearchEngine(policy, widths=(6, 4, 3), max_depth=3, cache_size=8, warmup=False)
+    board = chess.Board("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR w KQkq - 4 4")
+
+    result = engine.search(board, budget_ms=3_000)
+
+    assert result.move in board.legal_moves
