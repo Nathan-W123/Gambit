@@ -17,8 +17,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import sys
 import threading
+import time
 from pathlib import Path
 
 import chess
@@ -30,6 +32,11 @@ from ..search import SearchEngine
 BASE_URL = "https://lichess.org"
 STANDARD_VARIANTS = {"standard", "fromPosition"}
 DEFAULT_SPEEDS = {"bullet", "blitz"}
+
+# An opponent whose own rating is provisional tells us little: Glicko moves
+# our rating by their certainty as well as ours, so a 1500?-vs-1500? game
+# barely narrows either RD. Require a settled opponent.
+MIN_OPPONENT_GAMES = 50
 
 
 class LichessClient:
@@ -82,6 +89,186 @@ class LichessClient:
         )
         return r.ok
 
+    def online_bots(self, count: int = 200) -> list[dict]:
+        """Snapshot of the bots currently online.
+
+        This is the only route to a self-started game. `/api/board/seek`
+        posts a lobby seek, but the Board API refuses BOT accounts by
+        design, so a bot cannot advertise itself in the pool -- it either
+        waits to be challenged or challenges someone directly.
+        """
+        r = self.session.get(
+            self._url("/api/bot/online"), params={"nb": count}, stream=True, timeout=(10, 30)
+        )
+        r.raise_for_status()
+        return [json.loads(line) for line in r.iter_lines() if line]
+
+    def create_challenge(
+        self, username: str, clock_limit: int, clock_increment: int, rated: bool = True
+    ) -> str | None:
+        """Challenge `username`; returns the challenge id, or None if refused.
+
+        Refusal is routine rather than exceptional -- the opponent may have
+        gone offline, be mid-game, or decline bots outright -- so this
+        reports it in the return value instead of raising.
+        """
+        r = self.session.post(
+            self._url(f"/api/challenge/{username}"),
+            data={
+                "rated": "true" if rated else "false",
+                "clock.limit": clock_limit,
+                "clock.increment": clock_increment,
+                "variant": "standard",
+                "color": "random",
+            },
+            timeout=10,
+        )
+        if not r.ok:
+            return None
+        body = r.json()
+        return body.get("id") or body.get("challenge", {}).get("id")
+
+    def cancel_challenge(self, challenge_id: str) -> None:
+        self.session.post(self._url(f"/api/challenge/{challenge_id}/cancel"), timeout=10)
+
+
+def rank_opponents(
+    bots: list[dict],
+    rating: int,
+    band: int,
+    speed: str = "bullet",
+    exclude: set[str] = frozenset(),
+) -> list[dict]:
+    """Online bots worth challenging, nearest rating first.
+
+    Glicko-2 narrows RD fastest against opponents near your own strength:
+    losing to a 3000 or beating a 1200 is the outcome it already predicted,
+    so it barely moves the estimate. Everything outside `band` is dropped
+    for that reason rather than out of politeness.
+    """
+    ours = rating
+    picks = []
+    for bot in bots:
+        name = bot.get("username", "")
+        if not name or name.lower() in exclude:
+            continue
+        perf = (bot.get("perfs") or {}).get(speed) or {}
+        their = perf.get("rating")
+        if not their or perf.get("prov") or perf.get("games", 0) < MIN_OPPONENT_GAMES:
+            continue
+        if abs(their - ours) > band:
+            continue
+        picks.append(bot)
+    return sorted(picks, key=lambda b: abs(b["perfs"][speed]["rating"] - ours))
+
+
+class Seeker:
+    """Issues outgoing challenges so the bot does not wait to be found.
+
+    A fresh BOT account is invisible -- provisional 1500, no games, nobody
+    hunting it -- so sitting on the event stream yields a trickle. This
+    keeps one challenge outstanding whenever the bot is idle, which is what
+    turns a rating estimate from a week's wait into an evening's.
+
+    One game at a time, deliberately. Search is CPU-bound, so two
+    concurrent games split the same cores and *both* overrun their move
+    budget; two lost-on-time games are worse than one played properly.
+    """
+
+    def __init__(
+        self,
+        client: LichessClient,
+        is_idle,
+        speed: str = "bullet",
+        clock: tuple[int, int] = (60, 1),
+        band: int = 250,
+        poll_s: float = 15.0,
+        challenge_ttl_s: float = 45.0,
+        cooldown_s: float = 900.0,
+    ):
+        self.client = client
+        self.is_idle = is_idle
+        self.speed = speed
+        self.clock = clock
+        self.band = band
+        self.poll_s = poll_s
+        self.challenge_ttl_s = challenge_ttl_s
+        self.cooldown_s = cooldown_s
+        self.outstanding: str | None = None
+        self._sent_at = 0.0
+        self._cooldown: dict[str, float] = {}
+        self._rating = 1500
+        self._lock = threading.Lock()
+
+    def note_rating(self, rating: int) -> None:
+        """Follow our own rating, so the target band moves with it."""
+        with self._lock:
+            self._rating = rating
+
+    def clear(self) -> None:
+        """A challenge resolved -- accepted, declined or cancelled."""
+        with self._lock:
+            self.outstanding = None
+
+    def _fresh_cooldowns(self, now: float) -> set[str]:
+        return {u for u, until in self._cooldown.items() if until > now}
+
+    def tick(self, now: float) -> None:
+        """One pass of the seek loop. Separated from the sleep so it tests."""
+        if not self.is_idle():
+            # Mid-game: a challenge that lands now would queue a second
+            # concurrent game, so retract it.
+            if self.outstanding:
+                self.client.cancel_challenge(self.outstanding)
+                self.clear()
+            return
+
+        if self.outstanding:
+            if now - self._sent_at > self.challenge_ttl_s:
+                self.client.cancel_challenge(self.outstanding)
+                self.clear()
+            return
+
+        with self._lock:
+            rating = self._rating
+        try:
+            bots = self.client.online_bots()
+        except Exception as exc:  # a flaky poll must not end the seek loop
+            print(f"seek: could not list bots ({exc!r})", file=sys.stderr)
+            return
+
+        candidates = rank_opponents(
+            bots, rating, self.band, self.speed, exclude=self._fresh_cooldowns(now)
+        )
+        if not candidates:
+            print(f"seek: nobody online within {self.band} of {rating}")
+            return
+
+        # Nearest-first, but not deterministically nearest: always picking
+        # the single closest bot would replay the same pairing every cycle
+        # and Glicko learns less from a repeated opponent than a varied one.
+        target = random.choice(candidates[:8])
+        name = target["username"]
+        their = target["perfs"][self.speed]["rating"]
+        self._cooldown[name.lower()] = now + self.cooldown_s
+
+        challenge_id = self.client.create_challenge(name, *self.clock)
+        if challenge_id:
+            with self._lock:
+                self.outstanding = challenge_id
+            self._sent_at = now
+            print(f"seek: challenged {name} ({their}) as {rating}")
+        else:
+            print(f"seek: {name} would not take a challenge")
+
+    def run(self) -> None:
+        while True:
+            try:
+                self.tick(time.monotonic())
+            except Exception as exc:
+                print(f"seek: {exc!r}", file=sys.stderr)
+            time.sleep(self.poll_s)
+
 
 class BotRunner:
     def __init__(
@@ -90,13 +277,46 @@ class BotRunner:
         engine: NetEngine,
         allowed_users: set[str] | None = None,
         speeds: set[str] | None = None,
+        max_games: int = 1,
+        assumed_rating: int = 1500,
     ):
         self.client = client
         self.engine = engine
         self.allowed_users = {u.lower() for u in allowed_users} if allowed_users else None
         self.speeds = speeds or DEFAULT_SPEEDS
-        self.account_id = client.account()["id"].lower()
+        self.max_games = max_games
+        self.assumed_rating = assumed_rating
+        self.active: set[str] = set()
+        self._lock = threading.Lock()
+        self.seeker: Seeker | None = None
+        account = client.account()
+        self.account_id = account["id"].lower()
         print(f"playing as {self.account_id}")
+
+    def rating(self, speed: str = "bullet") -> int:
+        """Glicko's estimate of us, which is what opponent choice follows.
+
+        Lichess seeds a BOT account at 3000 with RD 500 -- this account
+        read 1500 before the upgrade and 3000 immediately after, with no
+        games played. That is far above what this net plays at, but
+        chasing it downwards is the fast path rather than a problem to
+        fix: with RD that wide, losing to opponents the estimate calls our
+        equals moves us hundreds of points a game. Measured here, one loss
+        to a 3035 took us 3000 -> 2780.
+
+        Anchoring on a low prior instead is the trap, and it is the
+        intuitive-looking mistake. It pairs us with opponents we beat,
+        which the estimate already predicts, so the rating barely moves
+        while RD shrinks -- locking the wrong number in rather than
+        correcting it. `assumed_rating` is only a fallback for when
+        Lichess reports no record at all.
+        """
+        perf = (self.client.account().get("perfs") or {}).get(speed) or {}
+        return int(perf.get("rating", self.assumed_rating))
+
+    def is_idle(self) -> bool:
+        with self._lock:
+            return len(self.active) < self.max_games
 
     def should_accept(self, challenge: dict) -> tuple[bool, str]:
         if challenge.get("variant", {}).get("key") not in STANDARD_VARIANTS:
@@ -106,14 +326,25 @@ class BotRunner:
         challenger = challenge.get("challenger", {}).get("id", "").lower()
         if self.allowed_users is not None and challenger not in self.allowed_users:
             return False, "generic"
+        if not self.is_idle():
+            # Search is CPU-bound; a second concurrent game would make both
+            # overrun their clocks. "later" tells the challenger to retry.
+            return False, "later"
         return True, ""
 
     def run(self) -> None:
+        if self.seeker is not None:
+            self.seeker.note_rating(self.rating())
+            threading.Thread(target=self.seeker.run, daemon=True).start()
         print("waiting for challenges (ctrl-c to stop)")
         for event in self.client.stream_events():
             kind = event.get("type")
             if kind == "challenge":
                 challenge = event["challenge"]
+                # Our own outgoing challenges echo back on this stream;
+                # accepting one would be answering ourselves.
+                if challenge.get("challenger", {}).get("id", "").lower() == self.account_id:
+                    continue
                 ok, reason = self.should_accept(challenge)
                 who = challenge.get("challenger", {}).get("name", "?")
                 if ok:
@@ -122,9 +353,32 @@ class BotRunner:
                 else:
                     print(f"declining {challenge['id']} from {who} ({reason})")
                     self.client.decline_challenge(challenge["id"], reason)
+            elif kind in ("challengeDeclined", "challengeCanceled"):
+                # Worth logging: roughly half of outgoing challenges end
+                # here, and without a line the seek loop just goes quiet
+                # for a cycle and looks stalled.
+                who = event.get("challenge", {}).get("destUser", {}).get("name", "?")
+                print(f"seek: {who} declined")
+                if self.seeker is not None:
+                    self.seeker.clear()
             elif kind == "gameStart":
                 game_id = event["game"]["id"]
+                with self._lock:
+                    self.active.add(game_id)
+                if self.seeker is not None:
+                    self.seeker.clear()
                 threading.Thread(target=self._play_game, args=(game_id,), daemon=True).start()
+            elif kind == "gameFinish":
+                with self._lock:
+                    self.active.discard(event["game"]["id"])
+                if self.seeker is not None:
+                    # The rating has just moved; retarget the band on it.
+                    try:
+                        rating = self.rating()
+                        self.seeker.note_rating(rating)
+                        print(f"rating now {rating}")
+                    except Exception:
+                        pass
 
     def _play_game(self, game_id: str) -> None:
         print(f"[{game_id}] started")
@@ -179,6 +433,11 @@ class BotRunner:
                     print(f"[{game_id}] move {choice.move.uci()} rejected", file=sys.stderr)
         except Exception as exc:  # a dead game thread should not kill the bot
             print(f"[{game_id}] error: {exc!r}", file=sys.stderr)
+        finally:
+            # gameFinish clears this too, but a dropped stream means it may
+            # never arrive -- and a stuck entry would idle the bot forever.
+            with self._lock:
+                self.active.discard(game_id)
 
 
 def main(argv=None) -> int:
@@ -190,8 +449,28 @@ def main(argv=None) -> int:
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--only-from", default="", help="comma-separated usernames allowed to challenge")
     p.add_argument("--speeds", default="bullet,blitz")
+    # On by default: an unsearched policy net misses one-move tactics (see
+    # the README's mate-in-one example), and that is a worse failure mode on
+    # a live ladder than the extra latency search costs. `--search` is kept,
+    # now a no-op, so an existing invocation that passes it does not break;
+    # `--no-search` is the actual opt-out, for comparing against the raw
+    # policy or if the clock budget turns out too tight for a given machine.
     p.add_argument("--search", action="store_true",
-                   help="look ahead with alpha-beta, spending the clock allowance per move")
+                   help="look ahead with alpha-beta (default; kept for backward compatibility)")
+    p.add_argument("--no-search", dest="search", action="store_false",
+                   help="play the raw policy move with no lookahead")
+    p.set_defaults(search=True)
+    p.add_argument("--seek", action="store_true",
+                   help="challenge online bots instead of only waiting to be challenged")
+    p.add_argument("--seek-band", type=int, default=250,
+                   help="only challenge bots within this many rating points (default 250)")
+    p.add_argument("--seek-clock", default="60+1",
+                   help="time control for outgoing challenges, seconds+increment (default 60+1)")
+    p.add_argument("--max-games", type=int, default=1,
+                   help="concurrent games; >1 splits the CPU and overruns move budgets")
+    p.add_argument("--assume-rating", type=int, default=1500,
+                   help="strength prior for picking opponents before the first game "
+                        "(Lichess seeds new bots at a meaningless 3000)")
     a = p.parse_args(argv)
 
     client = LichessClient(a.token)
@@ -217,7 +496,19 @@ def main(argv=None) -> int:
     if a.search:
         engine = SearchEngine(engine)
     allowed = {u.strip() for u in a.only_from.split(",") if u.strip()} or None
-    runner = BotRunner(client, engine, allowed_users=allowed, speeds=set(a.speeds.split(",")))
+    runner = BotRunner(
+        client,
+        engine,
+        allowed_users=allowed,
+        speeds=set(a.speeds.split(",")),
+        max_games=a.max_games,
+        assumed_rating=a.assume_rating,
+    )
+    if a.seek:
+        limit, _, inc = a.seek_clock.partition("+")
+        clock = (int(limit), int(inc or 0))
+        speed = "bullet" if clock[0] <= 179 else "blitz"
+        runner.seeker = Seeker(client, runner.is_idle, speed=speed, clock=clock, band=a.seek_band)
     runner.run()
     return 0
 
