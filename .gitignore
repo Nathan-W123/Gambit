@@ -8,8 +8,12 @@ venv/
 .ipynb_checkpoints/
 
 # Data & model artifacts
-data/
-checkpoints/
+# Anchored with a leading slash: an unanchored `data/` matches a directory
+# of that name at any depth, which silently swallowed the `src/chessml/data`
+# source package -- ingest, dataset and the shard formats were untracked
+# from the first commit, so a fresh clone could not train at all.
+/data/
+/checkpoints/
 *.pgn
 *.pgn.zst
 *.npz
@@ -33,3 +37,11 @@ templates/
 
 # training logs
 logs/
+
+# Browser profile written inside the repo by the LinkedIn asset tooling
+# (Edge launched with --user-data-dir here). Holds cookies, saved logins,
+# history and crash dumps containing raw process memory -- never commit it.
+edge-profile/
+
+# Node deps for tools/build_linkedin_workbook.mjs
+node_modules/
