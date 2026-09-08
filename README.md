@@ -87,8 +87,30 @@ loads fine in place and breaks the moment the file is copied on its own.
 ## Search
 
 `src/chessml/search.py` wraps the net in alpha-beta so it stops playing on
-pure instinct. Pass `--search` to either bot; without it they play the raw
-policy move as before.
+pure instinct. It is **on by default** for `bot.lichess`; pass `--no-search`
+to play the raw policy move instead.
+
+It is on by default because it was measured, not assumed. `chessml.match`
+plays two configurations of the same net against each other in
+colour-reversed pairs:
+
+```bash
+python -m chessml.match checkpoints/bullet2400-6x128/latest.pt --games 30
+```
+
+Search scored **+8 =1 −0 over 9 games (94%)** against the raw policy at
+600ms a move, every win by checkmate. That is the justification; the
+mate-in-one anecdote below is no longer it, since the epoch-2 net finds
+that mate unaided.
+
+One thing the match does *not* excuse. Watching real games, search
+routinely plays openings the policy rates near zero — `d3`, `b3`, `h4`,
+moves logged at `p=0.00`. The likely cause is the value head: it is trained
+to predict human game results, and at shallow depth a quiet pawn move
+avoids the tactical resolution the eval cannot see far enough to judge. So
+search is trading a catastrophic, constant failure (the raw policy hangs
+pieces to any two-move tactic) for a lesser, chronic one. Both are real;
+only the worse one is fixed.
 
 The design is shaped by one number: ~9ms per evaluation means a 1+1 bullet
 move affords roughly 70 sequential evaluations, four orders of magnitude
@@ -223,6 +245,38 @@ python -m chessml.bot.lichess play checkpoints/latest.pt --only-from your_userna
 
 Then challenge the bot account from your normal account.
 
+### Finding games on its own
+
+Waiting to be challenged does not work for a new account: it has no rating,
+no games, and nobody is looking for it. `--seek` challenges online bots
+instead, which is the only way for a bot to start its own game —
+`/api/board/seek` posts a lobby seek but the Board API refuses BOT accounts
+by design.
+
+```bash
+python -m chessml.bot.lichess play checkpoints/latest.pt --seek --seek-band 250
+```
+
+It keeps one challenge outstanding whenever it is idle, targeting bots
+within `--seek-band` of its own rating and following that rating as it
+moves. Roughly half of outgoing challenges are declined, which is normal;
+in practice this yields something like 8–12 games an hour.
+
+**One game at a time**, and that is deliberate rather than a limitation.
+Search is CPU-bound, so two concurrent games split the same cores and
+*both* overrun their move budgets. Incoming challenges while busy are
+declined with `later`. `--max-games` raises it if you have cores to spare.
+
+**A new BOT account is seeded at rating 3000.** Measured here: 1500 before
+the upgrade, 3000 immediately after, with `rd: 500` and no games played.
+Do not "correct" that by anchoring opponent choice on a lower prior — it
+pairs you with opponents you beat, which Glicko already predicts, so the
+rating barely moves while RD shrinks, locking the wrong number in. Chasing
+it downwards against strong opponents is what actually converges: measured,
+3000 → 2780 → 2679 → 2598 over four games. Note that RD collapses faster
+than the rating falls (500 → 140 in six games), so the provisional `?`
+clears well before the number is trustworthy.
+
 ## Playing from any board on screen
 
 `chessml.bot.screen` drives a board purely by reading pixels and clicking --
@@ -348,8 +402,36 @@ build instead.
 Worth being explicit, because "Lichess" means two unrelated things here:
 
 - **database.lichess.org** — static monthly dumps of games humans already
-  played. This is the *only* source of training data.
-- **lichess.org/api** — the live Bot API. Play only, never training.
+  played. This is the bulk source of training data.
+- **lichess.org/api** — the live Bot API. Primarily play, but also a second,
+  much smaller training source: see below.
+
+### Learning from the bot's own games
+
+`chessml.data.lichess_games` turns games the bot has played into shards in
+exactly `ingest`'s format, so the trainer reads them with no changes:
+
+```bash
+python -m chessml.data.lichess_games Nazebuilds data/live --max-games 200
+python -m chessml.train data/live --epochs 1
+```
+
+**Only the opponent's moves become labels.** Our side of these games is the
+side that lost them; copying it would train the net towards the mistakes
+being punished. The opponents are engines rated 2300–3000, so their replies
+are expert labels on positions *this net actually reaches* — which no
+archive can provide, because no human ever reached them. `--include-own`
+exists to experiment with the other choice, and is off for that reason.
+
+Be clear-eyed about the scale. Measured here: 9 games yielded **296
+positions**, about 33 per game. The first net was trained on 5M. Matching
+that from live play would take ~150,000 games, which at the rate a single
+bot can find opponents is not a realistic path. This is a fine-tuning
+supplement on hard, on-distribution positions — not a replacement for the
+archive.
+
+Still supervised imitation, not reinforcement learning: the label is "a
+stronger engine played this", not "this won".
 
 The simulator does not generate training data. Under supervised learning there
 is no self-play: the net learns from human moves, and python-chess is used to
@@ -359,15 +441,15 @@ approach would need, and that is the fork this project did not take.
 
 ## Status
 
-First real net trained: `bullet2400-6x128`, one epoch over 5M positions from
-2024-01 with both players ≥2400 in bullet. ~5.5 hours on this CPU.
+`bullet2400-6x128`, now two epochs over 5M positions from 2024-01 with both
+players ≥2400 in bullet. The first epoch took ~5.5 hours on this CPU.
 
-| metric | value |
-| ------ | ----- |
-| val top-1 move agreement | **46.2%** (100k held-out positions) |
-| val policy loss | 1.772 (≈17% confidence on the human's move) |
-| val value loss | 0.802 |
-| inference | 5 ms/move |
+| metric | epoch 1 | epoch 2 (`latest.pt`) |
+| ------ | ------- | --------------------- |
+| val top-1 move agreement | 46.2% | **48.2%** (100k held-out positions) |
+| val policy loss | 1.772 | **1.663** |
+| val value loss | 0.802 | **0.779** |
+| inference | 5 ms/move | 5 ms/move |
 
 For scale, Maia — the published reference for this approach — tops out near
 50–55%, and that ceiling comes from human unpredictability rather than model
@@ -376,24 +458,29 @@ capacity. Random over ~30 legal moves would be ~3%.
 `python tools/inspect_net.py <checkpoint>` checks what it actually plays, which
 top-1 alone will not tell you:
 
-- **Openings are genuinely human.** From the start it plays e4 35% / d4 28% /
-  Nf3 13%; after 1.e4 it answers c5 27% / e6 14% / e5 13%. Left to play itself
+- **Openings are genuinely human.** From the start it plays e4 36% / d4 29% /
+  Nf3 13%; after 1.e4 it answers c5 28% / e5 14% / e6 13%. Left to play itself
   it produced a correct Najdorf Sicilian, English Attack, accurate well into
   double digits.
-- **Simple tactics: 3 of 4.** It takes a free queen (67%), a free rook (30%),
-  and recaptures (72%).
-- **It missed mate in one**, ranking Ra8# second at 15% behind a pointless king
-  move. The value head *knew* the position was winning (+0.74); the policy head
-  simply did not pick the mate.
+- **Simple tactics: 4 of 4.** Free queen (53%), free rook (81%), recapture
+  (69%), and — new in epoch 2 — **mate in one**, now its first choice at 18%.
+  Epoch 1 ranked that mate *second*, behind a pointless king move.
 
-That last point is the honest summary of what this net is. It is an imitator:
-nothing in the loss function rewards winning, only agreeing with humans, and
-artificial mating positions are rare in the training games. This is exactly the
-gap search is meant to close — a one-ply lookahead finds mate in one for free.
+The mate is worth dwelling on, because it was the standing example of what
+this net could not do, and more training fixed it rather than search. It is
+still an imitator: nothing in the loss rewards winning, only agreeing with
+humans, and mating positions are rare in the training games. Epoch 2 did not
+change that — it just saw enough of them.
+
+Where imitation still shows is live play. Against engines rated 2200–3000 it
+has yet to score, losing every game by checkmate rather than on time. The raw
+policy is the weaker half of that: search beats it 94% head to head (see
+**Search** above). Both facts are the same fact — the net knows what a human
+would play, and that is not the same as knowing what wins.
 
 ## Next
 
 - Opening book from the same ingest pass; bullet rewards instant book moves
 - A second net at a lower rating floor, for a bot that is fun rather than brutal
-- More data: one epoch over 5M is a first pass, not a converged model
+- More data: two epochs over 5M is still a first pass, not a converged model
 - Export to ONNX / OpenVINO to use the Arc iGPU and NPU for inference
