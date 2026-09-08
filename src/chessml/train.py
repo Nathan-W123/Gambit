@@ -23,6 +23,12 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from .data.dataset import ShardDataset, split_dataset
+from .data.selfplay import (
+    SelfPlayDataset,
+    is_selfplay_dir,
+    soft_cross_entropy,
+    top1_agreement,
+)
 from .model import ChessNet, ModelConfig, save_checkpoint
 from .perf import disable_power_throttling
 
@@ -45,19 +51,37 @@ def resume_epoch(step: int, steps_per_epoch: int) -> int:
     return step // steps_per_epoch
 
 
-def evaluate(model: ChessNet, loader: DataLoader, device: torch.device, max_batches: int = 0) -> dict:
+def policy_loss(logits: torch.Tensor, target, selfplay: bool, label_smoothing: float = 0.0) -> torch.Tensor:
+    """Cross-entropy against either a single move or a search distribution."""
+    if selfplay:
+        idx, prob = target
+        return soft_cross_entropy(logits, idx, prob)
+    return F.cross_entropy(logits, target, label_smoothing=label_smoothing)
+
+
+def evaluate(model: ChessNet, loader: DataLoader, device: torch.device, max_batches: int = 0, selfplay: bool = False) -> dict:
     model.eval()
     totals = {"policy": 0.0, "value": 0.0, "top1": 0.0, "n": 0}
     with torch.inference_mode():
-        for i, (x, move, value) in enumerate(loader):
+        for i, batch in enumerate(loader):
             if max_batches and i >= max_batches:
                 break
-            x, move, value = x.to(device), move.to(device), value.to(device)
+            if selfplay:
+                x, idx, prob, value = (t.to(device) for t in batch)
+                target, size = (idx, prob), x.shape[0]
+            else:
+                x, move, value = (t.to(device) for t in batch)
+                target, size = move, x.shape[0]
+
             logits, pred = model(x)
-            totals["policy"] += F.cross_entropy(logits, move, reduction="sum").item()
+            totals["policy"] += policy_loss(logits, target, selfplay).item() * size
             totals["value"] += F.mse_loss(pred, value, reduction="sum").item()
-            totals["top1"] += (logits.argmax(1) == move).sum().item()
-            totals["n"] += x.shape[0]
+            totals["top1"] += (
+                top1_agreement(logits, idx, prob).item() * size
+                if selfplay
+                else (logits.argmax(1) == move).sum().item()
+            )
+            totals["n"] += size
     n = max(totals["n"], 1)
     model.train()
     return {
@@ -78,9 +102,17 @@ def train(args) -> None:
         flush=True,
     )
 
-    dataset = ShardDataset(args.shard_dir)
+    # Self-play shards carry a search distribution per position instead of
+    # a single human move, which needs a different loss. Detected from the
+    # directory rather than flagged, so the same command works for both.
+    selfplay = is_selfplay_dir(args.shard_dir)
+    dataset = SelfPlayDataset(args.shard_dir) if selfplay else ShardDataset(args.shard_dir)
     train_set, val_set = split_dataset(dataset, args.val_fraction)
-    print(f"positions: {len(dataset):,} ({len(train_set):,} train / {len(val_set):,} val)", flush=True)
+    print(
+        f"positions: {len(dataset):,} ({len(train_set):,} train / {len(val_set):,} val)"
+        + ("  [self-play: soft policy targets]" if selfplay else ""),
+        flush=True,
+    )
 
     common = dict(num_workers=args.workers, pin_memory=(device.type == "cuda"))
     train_loader = DataLoader(
@@ -150,14 +182,17 @@ def train(args) -> None:
     try:
         for epoch in range(start_epoch, args.epochs):
             t0, seen = time.time(), 0
-            for x, move, value in train_loader:
-                x = x.to(device, non_blocking=True)
-                move = move.to(device, non_blocking=True)
-                value = value.to(device, non_blocking=True)
+            for batch in train_loader:
+                if selfplay:
+                    x, idx, prob, value = (t.to(device, non_blocking=True) for t in batch)
+                    target = (idx, prob)
+                else:
+                    x, move, value = (t.to(device, non_blocking=True) for t in batch)
+                    target = move
 
                 with torch.amp.autocast("cuda", enabled=use_amp):
                     logits, pred = model(x)
-                    p_loss = F.cross_entropy(logits, move, label_smoothing=args.label_smoothing)
+                    p_loss = policy_loss(logits, target, selfplay, args.label_smoothing)
                     v_loss = F.mse_loss(pred, value)
                     loss = p_loss + args.value_weight * v_loss
 
@@ -181,14 +216,14 @@ def train(args) -> None:
                     )
 
                 if args.checkpoint_every and step % args.checkpoint_every == 0:
-                    quick = evaluate(model, val_loader, device, max_batches=8)
+                    quick = evaluate(model, val_loader, device, max_batches=8, selfplay=selfplay)
                     checkpoint("latest.pt", epoch, metrics=quick)
                     print(
                         f"  checkpoint at step {step}: val top1 {quick['top1']:.1%}",
                         flush=True,
                     )
 
-            metrics = evaluate(model, val_loader, device)
+            metrics = evaluate(model, val_loader, device, selfplay=selfplay)
             print(
                 f"[epoch {epoch}] val policy {metrics['policy_loss']:.3f}  "
                 f"value {metrics['value_loss']:.3f}  top1 {metrics['top1']:.1%}",

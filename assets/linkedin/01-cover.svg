@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1200" viewBox="0 0 1200 1200">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#091519"/><stop offset="1" stop-color="#173940"/></linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0"><stop stop-color="#6CE2C7"/><stop offset="1" stop-color="#E2C477"/></linearGradient>
+  </defs>
+  <rect width="1200" height="1200" fill="url(#bg)"/>
+  <g opacity=".18" stroke="#6CE2C7" fill="none"><path d="M38 121C316 193 402 239 556 364S853 496 1168 427"/><path d="M-12 834C286 743 432 726 649 810s353 46 569-35"/><circle cx="556" cy="364" r="8" fill="#6CE2C7"/><circle cx="649" cy="810" r="8" fill="#6CE2C7"/><circle cx="853" cy="496" r="8" fill="#6CE2C7"/></g>
+  <text x="92" y="142" fill="#6CE2C7" font-family="Arial, sans-serif" font-size="28" font-weight="700" letter-spacing="5">BUILD LOG / 2026</text>
+  <text x="92" y="270" fill="#F5F1E8" font-family="Georgia, serif" font-size="92" font-weight="700">Teaching a neural</text>
+  <text x="92" y="368" fill="#F5F1E8" font-family="Georgia, serif" font-size="92" font-weight="700">network to play</text>
+  <text x="92" y="466" fill="url(#accent)" font-family="Georgia, serif" font-size="92" font-weight="700">bullet chess.</text>
+  <text x="96" y="536" fill="#B8C8C5" font-family="Arial, sans-serif" font-size="31">A 2M-parameter policy + value CNN trained on 5M high-rated games.</text>
+  <g transform="translate(92 655)">
+    <rect width="612" height="408" rx="8" fill="#E8DBC1"/>
+    <g fill="#5B7D76">
+      <rect x="0" y="0" width="76.5" height="51"/><rect x="153" y="0" width="76.5" height="51"/><rect x="306" y="0" width="76.5" height="51"/><rect x="459" y="0" width="76.5" height="51"/>
+      <rect x="76.5" y="51" width="76.5" height="51"/><rect x="229.5" y="51" width="76.5" height="51"/><rect x="382.5" y="51" width="76.5" height="51"/><rect x="535.5" y="51" width="76.5" height="51"/>
+      <rect x="0" y="102" width="76.5" height="51"/><rect x="153" y="102" width="76.5" height="51"/><rect x="306" y="102" width="76.5" height="51"/><rect x="459" y="102" width="76.5" height="51"/>
+      <rect x="76.5" y="153" width="76.5" height="51"/><rect x="229.5" y="153" width="76.5" height="51"/><rect x="382.5" y="153" width="76.5" height="51"/><rect x="535.5" y="153" width="76.5" height="51"/>
+      <rect x="0" y="204" width="76.5" height="51"/><rect x="153" y="204" width="76.5" height="51"/><rect x="306" y="204" width="76.5" height="51"/><rect x="459" y="204" width="76.5" height="51"/>
+      <rect x="76.5" y="255" width="76.5" height="51"/><rect x="229.5" y="255" width="76.5" height="51"/><rect x="382.5" y="255" width="76.5" height="51"/><rect x="535.5" y="255" width="76.5" height="51"/>
+      <rect x="0" y="306" width="76.5" height="51"/><rect x="153" y="306" width="76.5" height="51"/><rect x="306" y="306" width="76.5" height="51"/><rect x="459" y="306" width="76.5" height="51"/>
+      <rect x="76.5" y="357" width="76.5" height="51"/><rect x="229.5" y="357" width="76.5" height="51"/><rect x="382.5" y="357" width="76.5" height="51"/><rect x="535.5" y="357" width="76.5" height="51"/>
+    </g>
+    <text x="246" y="255" text-anchor="middle" fill="#F8F4EC" font-family="Georgia, serif" font-size="190">♘</text>
+    <text x="400" y="356" text-anchor="middle" fill="#1B2A29" font-family="Georgia, serif" font-size="150">♛</text>
+  </g>
+  <g transform="translate(765 715)">
+    <text fill="#F5F1E8" font-family="Arial, sans-serif" font-size="27" letter-spacing="2">FIRST CHECKPOINT</text>
+    <text y="86" fill="#6CE2C7" font-family="Arial, sans-serif" font-size="78" font-weight="700">48.2%</text>
+    <text y="130" fill="#B8C8C5" font-family="Arial, sans-serif" font-size="28">move agreement</text>
+    <path d="M0 177H334" stroke="#54736E"/>
+    <text y="233" fill="#E2C477" font-family="Arial, sans-serif" font-size="54" font-weight="700">5 ms</text>
+    <text y="276" fill="#B8C8C5" font-family="Arial, sans-serif" font-size="28">per move, locally</text>
+  </g>
+  <text x="92" y="1134" fill="#B8C8C5" font-family="Arial, sans-serif" font-size="24">CHESS ML • SUPERVISED LEARNING + SEARCH • 1+1 BULLET</text>
+</svg>

@@ -473,8 +473,13 @@ def main(argv=None) -> int:
                    help="how to enter moves; mismatches auto-fall-back to the other")
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--device", default="cpu")
+    # On by default — see the identical default flip in bot/lichess.py for
+    # why. `--no-search` is the real opt-out; `--search` stays as a no-op.
     p.add_argument("--search", action="store_true",
-                   help="look ahead with alpha-beta instead of playing the raw policy move")
+                   help="look ahead with alpha-beta (default; kept for backward compatibility)")
+    p.add_argument("--no-search", dest="search", action="store_false",
+                   help="play the raw policy move with no lookahead")
+    p.set_defaults(search=True)
     p.add_argument("--think-ms", type=float, default=250.0,
                    help="search time budget per move (with --search). Reading the board and "
                         "moving the mouse cost ~250ms on top of this, so budget accordingly")

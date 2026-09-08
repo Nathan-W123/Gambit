@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1200" viewBox="0 0 1200 1200">
+  <rect width="1200" height="1200" fill="#F6F3EC"/>
+  <rect x="0" y="0" width="1200" height="18" fill="#1B5553"/>
+  <text x="90" y="128" fill="#1A2E32" font-family="Georgia, serif" font-size="70" font-weight="700">The training curve, honestly.</text>
+  <text x="93" y="181" fill="#58706F" font-family="Arial, sans-serif" font-size="27">Validation move agreement on 100,000 held-out positions</text>
+  <g transform="translate(110 255)">
+    <line x1="0" y1="500" x2="950" y2="500" stroke="#B5C1BE" stroke-width="2"/>
+    <line x1="0" y1="360" x2="950" y2="360" stroke="#D7DEDB" stroke-width="2" stroke-dasharray="8 9"/>
+    <line x1="0" y1="220" x2="950" y2="220" stroke="#D7DEDB" stroke-width="2" stroke-dasharray="8 9"/>
+    <line x1="0" y1="80" x2="950" y2="80" stroke="#D7DEDB" stroke-width="2" stroke-dasharray="8 9"/>
+    <text x="-24" y="508" text-anchor="end" fill="#58706F" font-family="Arial" font-size="24">30%</text><text x="-24" y="368" text-anchor="end" fill="#58706F" font-family="Arial" font-size="24">40%</text><text x="-24" y="228" text-anchor="end" fill="#58706F" font-family="Arial" font-size="24">50%</text><text x="-24" y="88" text-anchor="end" fill="#58706F" font-family="Arial" font-size="24">60%</text>
+    <path d="M0 411 L80 374 L160 324 L240 296 L320 266 L400 239 L480 229 L560 208 L640 198 L720 201 L800 184 L880 170 L950 165" fill="none" stroke="#177D71" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+    <g fill="#177D71"><circle cx="0" cy="411" r="9"/><circle cx="240" cy="296" r="9"/><circle cx="480" cy="229" r="9"/><circle cx="720" cy="201" r="9"/><circle cx="950" cy="165" r="12"/></g>
+    <text x="0" y="550" fill="#58706F" font-family="Arial" font-size="25">start of epoch 2</text><text x="805" y="550" fill="#58706F" font-family="Arial" font-size="25">end of epoch 2</text>
+    <text x="970" y="174" fill="#177D71" font-family="Arial" font-size="40" font-weight="700">48.2%</text>
+  </g>
+  <g transform="translate(90 910)">
+    <rect width="310" height="175" rx="14" fill="#E5EEEA"/><text x="30" y="54" fill="#58706F" font-family="Arial" font-size="23" letter-spacing="2">TRAINING DATA</text><text x="30" y="124" fill="#1A2E32" font-family="Arial" font-size="52" font-weight="700">5.0M</text><text x="190" y="124" fill="#58706F" font-family="Arial" font-size="25">positions</text>
+    <rect x="350" width="310" height="175" rx="14" fill="#EEE8D9"/><text x="380" y="54" fill="#58706F" font-family="Arial" font-size="23" letter-spacing="2">MODEL SIZE</text><text x="380" y="124" fill="#1A2E32" font-family="Arial" font-size="52" font-weight="700">2.0M</text><text x="545" y="124" fill="#58706F" font-family="Arial" font-size="25">params</text>
+    <rect x="700" width="310" height="175" rx="14" fill="#E5EEEA"/><text x="730" y="54" fill="#58706F" font-family="Arial" font-size="23" letter-spacing="2">LOCAL SPEED</text><text x="730" y="124" fill="#1A2E32" font-family="Arial" font-size="52" font-weight="700">5 ms</text><text x="880" y="124" fill="#58706F" font-family="Arial" font-size="25">per move</text>
+  </g>
+  <text x="90" y="1150" fill="#58706F" font-family="Arial" font-size="24">Trained on 2400+ Lichess bullet games. The metric is agreement with a human move, not playing strength.</text>
+</svg>

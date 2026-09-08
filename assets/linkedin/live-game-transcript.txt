@@ -1,0 +1,36 @@
+chess-ml local self-play
+checkpoint: latest.onnx
+both sides: alpha-beta search | budget: 100 ms/move
+
+ 1W  Nf3     eval +0.01  d1   10 nodes    100 ms
+ 1B  Nf6     eval -0.01  d1    3 nodes    157 ms
+ 2W  d3      eval +0.02  d1    5 nodes    218 ms
+ 2B  d6      eval -0.00  d1    5 nodes    154 ms
+ 3W  Nbd2    eval +0.02  d1    6 nodes    108 ms
+ 3B  Nbd7    eval +0.00  d1   11 nodes    102 ms
+ 4W  g3      eval +0.02  d2   15 nodes    107 ms
+ 4B  g6      eval -0.00  d2   18 nodes    102 ms
+ 5W  Bh3     eval +0.04  d2   23 nodes    100 ms
+ 5B  h5      eval +0.02  d2   28 nodes    101 ms
+ 6W  Ng5     eval +0.12  d2   26 nodes    103 ms
+ 6B  Bh6     eval +0.04  d2   27 nodes    102 ms
+ 7W  f4      eval +0.09  d2   32 nodes    101 ms
+ 7B  e5      eval +0.04  d2   31 nodes    101 ms
+ 8W  e4      eval +0.06  d2   30 nodes    103 ms
+ 8B  Ng4     eval +0.05  d2   34 nodes    101 ms
+ 9W  Nxf7    eval +0.02  d3   33 nodes    105 ms
+ 9B  Kxf7    eval -0.04  d3   40 nodes    102 ms
+10W  Bxg4    eval +0.04  d3   42 nodes    100 ms
+10B  hxg4    eval -0.02  d3   41 nodes    106 ms
+11W  Qxg4    eval +0.07  d3   35 nodes    104 ms
+11B  Nf6     eval +0.09  d3   38 nodes    101 ms
+12W  Qf3     eval +0.00  d3   37 nodes    104 ms
+12B  Bg4     eval +0.11  d3   34 nodes    103 ms
+13W  Qf1     eval +0.00  d3   36 nodes    103 ms
+13B  exf4    eval +0.21  d3   33 nodes    100 ms
+14W  Nc4     eval +0.03  d3   41 nodes    104 ms
+14B  g5      eval +0.28  d3   37 nodes    100 ms
+
+status: live capture after 28 plies
+fen: r2q3r/ppp2k2/3p1n1b/6p1/2N1Ppb1/3P2P1/PPP4P/R1B1KQ1R w KQ - 0 15
+pgn: 1. Nf3 Nf6 2. d3 d6 3. Nbd2 Nbd7 4. g3 g6 5. Bh3 h5 6. Ng5 Bh6 7. f4 e5 8. e4 Ng4 9. Nxf7 Kxf7 10. Bxg4 hxg4 11. Qxg4 Nf6 12. Qf3 Bg4 13. Qf1 exf4 14. Nc4 g5
