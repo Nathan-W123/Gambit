@@ -14,6 +14,7 @@ with --resume.
 from __future__ import annotations
 
 import argparse
+import itertools
 import time
 import warnings
 from pathlib import Path
@@ -61,6 +62,15 @@ def resume_epoch(step: int, steps_per_epoch: int) -> int:
     if steps_per_epoch <= 0:
         return 0
     return step // steps_per_epoch
+
+
+def steps_left_in_epoch(step: int, steps_per_epoch: int) -> int:
+    """Batches still to run in the epoch that `step` falls in.
+
+    Resuming mid-epoch must not start that epoch over: the learning-rate
+    schedule has a fixed length and raises once it is overrun.
+    """
+    return steps_per_epoch - step % steps_per_epoch
 
 
 def policy_loss(logits: torch.Tensor, target, selfplay: bool, label_smoothing: float = 0.0) -> torch.Tensor:
@@ -196,7 +206,7 @@ def train(args) -> None:
     try:
         for epoch in range(start_epoch, args.epochs):
             t0, seen = time.time(), 0
-            for batch in train_loader:
+            for batch in itertools.islice(train_loader, steps_left_in_epoch(step, len(train_loader))):
                 if selfplay:
                     x, idx, prob, value = (t.to(device, non_blocking=True) for t in batch)
                     target = (idx, prob)
