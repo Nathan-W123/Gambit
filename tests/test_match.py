@@ -159,3 +159,19 @@ def test_sampling_restores_the_engine_temperature(net):
     sample_opening(net, 4, random.Random(0))
 
     assert net.temperature == 0.0
+
+
+def test_settings_reach_the_search():
+    from chessml.base import build_player
+    from chessml.match import parse_settings
+
+    settings = parse_settings("c_puct=2.0,batch_size=16")
+    assert settings == {"c_puct": 2.0, "batch_size": 16}
+
+    class Net:
+        def evaluate_batch(self, inputs):
+            return None
+
+    assert build_player(Net(), "mcts", settings).config.batch_size == 16
+    with pytest.raises(ValueError):
+        build_player(Net(), "alphabeta", settings)

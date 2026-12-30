@@ -112,12 +112,15 @@ def load_engine(path, device: str = "cpu", **kwargs) -> NetEngine:
     return PolicyEngine.from_checkpoint(path, device=device, **kwargs)
 
 
-def build_player(net: NetEngine, kind: str):
-    """Wrap a net in the requested move selection."""
+def build_player(net: NetEngine, kind: str, settings: dict | None = None):
+    """Wrap a net in the requested move selection. `settings` overrides
+    `MCTSConfig` fields and only applies to "mcts"."""
     if kind == "mcts":
-        from .mcts import MCTSEngine
+        from .mcts import MCTSConfig, MCTSEngine
 
-        return MCTSEngine(net)
+        return MCTSEngine(net, MCTSConfig(**(settings or {})))
+    if settings:
+        raise ValueError(f"settings only apply to mcts, not {kind}")
     if kind == "alphabeta":
         from .search import SearchEngine
 

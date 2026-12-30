@@ -199,12 +199,24 @@ def run_match(
     return result
 
 
+def parse_settings(text: str) -> dict:
+    """"c_puct=2.0,batch_size=16" as a dict, integers kept as integers."""
+    settings = {}
+    for item in filter(None, text.split(",")):
+        name, _, value = item.partition("=")
+        settings[name.strip()] = int(value) if value.strip().lstrip("-").isdigit() else float(value)
+    return settings
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("checkpoint", type=Path)
     p.add_argument("--a", default="alphabeta", choices=["mcts", "alphabeta", "policy"])
     p.add_argument("--b", default="policy", help="mcts | alphabeta | policy | stockfish:ELO")
     p.add_argument("--b-checkpoint", type=Path, help="net for side B (default: the same one)")
+    p.add_argument("--a-set", type=parse_settings, default={}, metavar="NAME=VALUE,...",
+                   help="MCTSConfig overrides for side A, e.g. c_puct=2.0,batch_size=16")
+    p.add_argument("--b-set", type=parse_settings, default={}, metavar="NAME=VALUE,...")
     p.add_argument("--stockfish", default=shutil.which("stockfish") or "/usr/games/stockfish")
     p.add_argument("--games", type=int, default=20)
     p.add_argument("--budget-ms", type=float, default=600.0,
@@ -223,11 +235,11 @@ def main(argv=None) -> int:
         extra = {"threads": a.threads} if path.suffix == ".onnx" else {}
         return load_engine(path, device=a.device, temperature=0.0, **extra)
 
-    side_a = build_player(net(a.checkpoint), a.a)
+    side_a = build_player(net(a.checkpoint), a.a, a.a_set)
     if a.b.startswith("stockfish:"):
         side_b = UciPlayer(a.stockfish, int(a.b.split(":")[1]))
     else:
-        side_b = build_player(net(a.b_checkpoint or a.checkpoint), a.b)
+        side_b = build_player(net(a.b_checkpoint or a.checkpoint), a.b, a.b_set)
 
     print(f"{a.a} vs {a.b}, {a.games} games, {a.budget_ms:.0f}ms/move, "
           f"{a.opening_plies}-ply sampled openings")
