@@ -155,6 +155,13 @@ def train(args) -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     step, start_epoch = 0, 0
 
+    if args.init_from:
+        blob = torch.load(args.init_from, map_location=device, weights_only=False)
+        if ModelConfig(**blob["config"]) != model.config:
+            raise SystemExit(f"{args.init_from} is {blob['config']}, not {model.config.to_dict()}")
+        model.load_state_dict(blob["state_dict"])
+        print(f"starting from the weights in {args.init_from}", flush=True)
+
     if args.resume:
         blob = torch.load(args.resume, map_location=device, weights_only=False)
         if ModelConfig(**blob["config"]) != model.config:
@@ -270,6 +277,9 @@ def main(argv=None) -> int:
     p.add_argument("shard_dir", type=Path)
     p.add_argument("--out-dir", type=Path, default=Path("checkpoints"))
     p.add_argument("--resume", type=Path, default=None, help="checkpoint to continue from")
+    p.add_argument("--init-from", type=Path, default=None,
+                   help="start from this net's weights with a fresh optimizer and schedule, "
+                        "e.g. to continue a finished run on new data")
     p.add_argument("--device", default="auto", help="auto | cuda | xpu | cpu")
     p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--batch-size", type=int, default=512)

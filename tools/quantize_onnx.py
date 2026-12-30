@@ -31,7 +31,14 @@ def sample_positions(shard_dir: Path, count: int, seed: int = 0) -> np.ndarray:
         return unpack_batch(blob["packed"][rows], blob["clock"][rows])
 
 
+# Policy (two) and value (one). They write the answer directly, so rounding
+# there is never averaged away: leaving them in fp32 took top-move agreement
+# from 88% to 95%, for a cost lost in the timing noise.
+HEAD_CONVS = 3
+
+
 def quantize(source: Path, out: Path, calibration: np.ndarray) -> Path:
+    import onnx
     from onnxruntime.quantization import (
         CalibrationDataReader,
         CalibrationMethod,
@@ -52,6 +59,7 @@ def quantize(source: Path, out: Path, calibration: np.ndarray) -> Path:
     with tempfile.TemporaryDirectory() as scratch:
         prepared = Path(scratch) / "prepared.onnx"
         quant_pre_process(str(source), str(prepared), skip_symbolic_shape=True)
+        convs = [n.name for n in onnx.load(str(prepared)).graph.node if n.op_type == "Conv"]
         quantize_static(
             str(prepared),
             str(out),
@@ -64,6 +72,7 @@ def quantize(source: Path, out: Path, calibration: np.ndarray) -> Path:
             # Only the convolutions: they are nearly all of the time, and the
             # small dense layers at the value output are the ones that suffer.
             op_types_to_quantize=["Conv"],
+            nodes_to_exclude=convs[-HEAD_CONVS:],
         )
     return out
 
@@ -86,8 +95,8 @@ def main(argv=None) -> int:
     a = p.parse_args(argv)
     out = a.out or a.model.with_suffix(".int8.onnx")
 
-    positions = sample_positions(a.shard_dir, 2048)
-    calibration, held_out = positions[:512], positions[512:]
+    positions = sample_positions(a.shard_dir, 2560)
+    calibration, held_out = positions[:1024], positions[1024:]
     quantize(a.model, out, calibration)
 
     before, after = OnnxEngine(a.model, threads=a.threads), OnnxEngine(out, threads=a.threads)
