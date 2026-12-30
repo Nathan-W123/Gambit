@@ -18,10 +18,13 @@ from chessml.encoding import (
     N_BINARY_PLANES,
     POLICY_SIZE,
     encode_planes,
+    encode_keys,
     encode_position,
     index_to_move,
     legal_move_indices,
+    legal_moves_and_indices,
     move_to_index,
+    position_key,
     pack_planes,
     unpack_planes,
 )
@@ -110,3 +113,37 @@ def test_back_rank_ray_move_is_not_a_promotion():
     move = chess.Move.from_uci("a7b8")
     assert board.is_valid() and board.is_legal(move)
     assert index_to_move(move_to_index(move, board.turn), board.turn, board) == move
+
+
+def _random_walks(games: int, plies: int):
+    rng = random.Random(4)
+    starts = [
+        chess.Board(),
+        chess.Board("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"),
+        chess.Board("n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1"),  # promotions
+        chess.Board("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"),  # pins and en passant
+        chess.Board.from_chess960_pos(100),
+    ]
+    for game in range(games):
+        board = starts[game % len(starts)].copy()
+        for _ in range(plies):
+            yield board
+            moves = list(board.legal_moves)
+            if not moves:
+                break
+            board.push(rng.choice(moves))
+
+
+def test_table_move_generation_matches_python_chess():
+    """Same moves in the same order: search breaks ties by position in the list."""
+    for board in _random_walks(games=40, plies=80):
+        moves, indices = legal_moves_and_indices(board)
+        assert moves == list(board.legal_moves), board.fen()
+        assert indices == [move_to_index(m, board.turn) for m in moves], board.fen()
+
+
+def test_batch_encoding_matches_one_at_a_time():
+    boards = [b.copy(stack=False) for b in _random_walks(games=15, plies=60)]
+    batch = encode_keys([position_key(b) for b in boards])
+    assert batch.dtype == np.float32
+    np.testing.assert_array_equal(batch, np.stack([encode_position(b) for b in boards]))
