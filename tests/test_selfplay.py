@@ -111,6 +111,24 @@ def test_resignation_ends_a_hopeless_game_early(engine, monkeypatch):
     assert record.result in {"1-0", "0-1"}
 
 
+@pytest.mark.parametrize("loser,expected", [(chess.WHITE, "0-1"), (chess.BLACK, "1-0")])
+def test_resignation_is_credited_to_the_right_side(engine, monkeypatch, loser, expected):
+    """Honest values alternate sign each ply. The counter used to reset on
+    every one of them, and the result went to the side that resigned."""
+    config = SelfPlayConfig(simulations=4, max_moves=60, resign_threshold=-0.9, resign_confirm=3)
+    real_search = engine.search
+
+    def lopsided(board, **kwargs):
+        result = real_search(board, **kwargs)
+        result.value = -0.99 if board.turn == loser else 0.99
+        return result
+
+    monkeypatch.setattr(engine, "search", lopsided)
+    record = play_game(engine, config, seed=2)
+
+    assert (record.reason, record.result) == ("resignation", expected)
+
+
 def test_shards_round_trip_through_the_dataset(engine, tmp_path):
     games = [play_game(engine, FAST, seed=s) for s in (5, 6)]
     expected = sum(len(g.positions) for g in games)

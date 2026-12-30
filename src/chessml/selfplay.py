@@ -54,7 +54,7 @@ class SelfPlayConfig:
     max_moves: int = 300  # plies, so a stuck game cannot run forever
     temperature_moves: int = 30
     resign_threshold: float | None = -0.95
-    resign_confirm: int = 4  # consecutive hopeless evaluations before resigning
+    resign_confirm: int = 4  # hopeless evaluations in a row, on the side's own moves
 
 
 @dataclass
@@ -105,7 +105,9 @@ def play_game(engine: MCTSEngine, config: SelfPlayConfig | None = None, seed: in
 
     board = chess.Board()
     record = GameRecord()
-    hopeless = 0
+    # Counted per side: values are from the mover's view, so a lost game
+    # reads bad, good, bad, good from one ply to the next.
+    hopeless = {chess.WHITE: 0, chess.BLACK: 0}
 
     while not board.is_game_over(claim_draw=True) and record.plies < config.max_moves:
         result = engine.search(board, simulations=config.simulations, add_noise=True)
@@ -126,15 +128,16 @@ def play_game(engine: MCTSEngine, config: SelfPlayConfig | None = None, seed: in
         temperature = 1.0 if record.plies < config.temperature_moves else 0.0
         moves, probs = result.policy(temperature=temperature)
         pick = int(np.random.choice(len(moves), p=probs)) if temperature else int(np.argmax(probs))
+        mover = board.turn
         board.push(moves[pick])
         record.plies += 1
 
         if config.resign_threshold is not None:
             # Resignation is a throughput decision: playing out a lost
             # position teaches little and costs as much as a real game.
-            hopeless = hopeless + 1 if result.value < config.resign_threshold else 0
-            if hopeless >= config.resign_confirm:
-                record.result = "0-1" if board.turn == chess.WHITE else "1-0"
+            hopeless[mover] = hopeless[mover] + 1 if result.value < config.resign_threshold else 0
+            if hopeless[mover] >= config.resign_confirm:
+                record.result = "0-1" if mover == chess.WHITE else "1-0"
                 record.reason = "resignation"
                 return record
 

@@ -100,6 +100,8 @@ class SearchEngine:
     either without knowing which they hold.
     """
 
+    timed = True  # `choose` accepts budget_ms
+
     def __init__(
         self,
         policy: NetEngine,

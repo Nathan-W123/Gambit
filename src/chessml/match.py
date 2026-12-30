@@ -1,4 +1,4 @@
-"""Head-to-head between two configurations of the same net.
+"""Head-to-head between two configurations, of one net or of two.
 
 A ladder rating cannot answer "is search helping?". It measures one
 configuration at a time, and Glicko needs dozens of games to move -- so
@@ -7,6 +7,11 @@ and a week. Playing them against each other answers it directly, in
 minutes, and every game is a paired comparison on identical weights.
 
     python -m chessml.match checkpoints/latest.pt --games 20
+    python -m chessml.match new.onnx --a mcts --b mcts --b-checkpoint old.onnx
+    python -m chessml.match new.onnx --a mcts --b stockfish:2000
+
+The last form plays Stockfish limited to a stated Elo, which puts a number
+on absolute strength rather than on a difference between our own versions.
 
 Two pieces of experimental design, both load-bearing:
 
@@ -25,15 +30,17 @@ from __future__ import annotations
 import argparse
 import math
 import random
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import chess
+import chess.engine
+import numpy as np
 
-from .base import load_engine
+from .base import MoveChoice, build_player, load_engine
 from .perf import disable_power_throttling
-from .search import SearchEngine
 
 # Long enough that a stuck game cannot run forever, generous enough that a
 # genuine endgame grind is not scored as a draw it did not earn.
@@ -89,6 +96,24 @@ class MatchResult:
         return (-400.0 * math.log10(1 / hi - 1) - -400.0 * math.log10(1 / lo - 1)) / 2
 
 
+class UciPlayer:
+    """An external UCI engine, limited to an Elo, as an opponent."""
+
+    timed = True
+
+    def __init__(self, path: str, elo: int):
+        self.engine = chess.engine.SimpleEngine.popen_uci(path)
+        self.engine.configure({"UCI_LimitStrength": True, "UCI_Elo": elo, "Threads": 1})
+
+    def choose(self, board: chess.Board, budget_ms: float = 100.0) -> MoveChoice:
+        limit = chess.engine.Limit(time=budget_ms / 1000.0)
+        move = self.engine.play(board, limit).move
+        return MoveChoice(move=move, value=0.0, confidence=1.0, considered=board.legal_moves.count())
+
+    def close(self) -> None:
+        self.engine.quit()
+
+
 def sample_opening(engine, plies: int, rng: random.Random) -> chess.Board:
     """A short opening drawn from the policy, not from uniform noise.
 
@@ -121,7 +146,7 @@ def play_game(white, black, opening: chess.Board, budget_ms: float) -> tuple[flo
     board = opening.copy()
     while not board.is_game_over(claim_draw=True) and len(board.move_stack) < MAX_PLIES:
         engine = white if board.turn == chess.WHITE else black
-        if isinstance(engine, SearchEngine):
+        if getattr(engine, "timed", False):
             choice = engine.choose(board, budget_ms=budget_ms)
         else:
             choice = engine.choose(board)
@@ -177,45 +202,60 @@ def run_match(
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("checkpoint", type=Path)
+    p.add_argument("--a", default="alphabeta", choices=["mcts", "alphabeta", "policy"])
+    p.add_argument("--b", default="policy", help="mcts | alphabeta | policy | stockfish:ELO")
+    p.add_argument("--b-checkpoint", type=Path, help="net for side B (default: the same one)")
+    p.add_argument("--stockfish", default=shutil.which("stockfish") or "/usr/games/stockfish")
     p.add_argument("--games", type=int, default=20)
     p.add_argument("--budget-ms", type=float, default=600.0,
-                   help="thinking time for the searching side (1+1 affords ~600ms)")
+                   help="thinking time a move for searching sides (1+1 affords ~600ms)")
     p.add_argument("--opening-plies", type=int, default=6)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--device", default="cpu")
+    p.add_argument("--threads", type=int, default=None,
+                   help="inference threads (.onnx only); 1 lets several matches share a machine")
     a = p.parse_args(argv)
 
     disable_power_throttling()
+    np.random.seed(a.seed)  # the policy samples openings from numpy's global state
 
-    # One net, two configurations over it -- so the comparison isolates
-    # search rather than confounding it with different weights.
-    net = load_engine(a.checkpoint, device=a.device, temperature=0.0)
-    searched = SearchEngine(net)
-    raw = load_engine(a.checkpoint, device=a.device, temperature=0.0)
+    def net(path: Path):
+        extra = {"threads": a.threads} if path.suffix == ".onnx" else {}
+        return load_engine(path, device=a.device, temperature=0.0, **extra)
 
-    print(f"search vs no-search, {a.games} games, {a.budget_ms:.0f}ms/move, "
+    side_a = build_player(net(a.checkpoint), a.a)
+    if a.b.startswith("stockfish:"):
+        side_b = UciPlayer(a.stockfish, int(a.b.split(":")[1]))
+    else:
+        side_b = build_player(net(a.b_checkpoint or a.checkpoint), a.b)
+
+    print(f"{a.a} vs {a.b}, {a.games} games, {a.budget_ms:.0f}ms/move, "
           f"{a.opening_plies}-ply sampled openings")
 
     started = time.perf_counter()
 
     def report(res, a_white, score, reason, plies):
-        tag = {1.0: "search WINS", 0.5: "draw", 0.0: "raw WINS "}[score]
-        print(f"  game {res.games:>3}  search as {'W' if a_white else 'B'}  "
-              f"{tag:<11} {reason:<20} {plies:>3} plies   "
-              f"running: +{res.wins} ={res.draws} -{res.losses}")
+        tag = {1.0: "A wins", 0.5: "draw", 0.0: "B wins"}[score]
+        print(f"  game {res.games:>3}  A as {'W' if a_white else 'B'}  "
+              f"{tag:<7} {reason:<20} {plies:>3} plies   "
+              f"running: +{res.wins} ={res.draws} -{res.losses}", flush=True)
 
-    result = run_match(
-        searched, raw,
-        games=a.games,
-        budget_ms=a.budget_ms,
-        opening_plies=a.opening_plies,
-        opening_engine=raw,
-        seed=a.seed,
-        on_game=report,
-    )
+    try:
+        result = run_match(
+            side_a, side_b,
+            games=a.games,
+            budget_ms=a.budget_ms,
+            opening_plies=a.opening_plies,
+            opening_engine=net(a.checkpoint),
+            seed=a.seed,
+            on_game=report,
+        )
+    finally:
+        if isinstance(side_b, UciPlayer):
+            side_b.close()
 
     elapsed = time.perf_counter() - started
-    print(f"\nsearch scored {result.score:.1%} "
+    print(f"\nA ({a.a}) scored {result.score:.1%} "
           f"(+{result.wins} ={result.draws} -{result.losses}) over {result.games} games")
     if result.elo is None:
         print("  elo: unbounded (shutout -- one side never scored)")

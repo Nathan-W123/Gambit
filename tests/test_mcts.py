@@ -111,12 +111,98 @@ def test_visits_are_conserved(engine):
 
 
 def test_more_simulations_sharpen_the_distribution(engine):
-    board = chess.Board()
+    """Measured on a forced mate, because that is real signal. From a quiet
+    position a random net has none, and flat is then the right answer."""
+    board = chess.Board("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR w KQkq - 4 4")
 
-    few = engine.search(board, simulations=40).policy()[1]
-    many = engine.search(board, simulations=400).policy()[1]
+    few = engine.search(board, simulations=100).policy()[1]
+    many = engine.search(board, simulations=800).policy()[1]
 
     assert many.max() > few.max()
+
+
+def test_root_value_reports_a_win(engine):
+    """The root's value once stayed at exactly 0 whatever the search found,
+    which silently disabled resignation in self-play."""
+    mate = chess.Board("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1")
+
+    result = engine.search(mate, simulations=400)
+
+    assert result.value == 1.0
+
+
+def test_root_value_is_the_average_of_what_was_seen(policy):
+    engine = MCTSEngine(policy, MCTSConfig(simulations=64))
+
+    class Losing:
+        def evaluate_batch(self, inputs):
+            logits = np.zeros((len(inputs), 4672), dtype=np.float32)
+            return logits, np.full(len(inputs), -0.5, dtype=np.float32)
+
+    engine.policy = Losing()
+    # Every child is bad for the opponent (+0.5 for us) and the root's own
+    # evaluation says -0.5; depth-one visits must pull the value upward.
+    result = engine.search(chess.Board(), simulations=16)
+    assert -0.5 < result.value <= 0.5
+
+
+def test_a_budget_is_not_capped_by_the_default_simulations(policy):
+    engine = MCTSEngine(policy, MCTSConfig(simulations=8))
+
+    result = engine.search(chess.Board(), budget_ms=300)
+
+    assert result.simulations > 8
+
+
+@pytest.mark.parametrize("batch_size", [1, 4, 32])
+def test_batching_leaves_no_virtual_loss_behind(policy, batch_size):
+    engine = MCTSEngine(policy, MCTSConfig(batch_size=batch_size))
+
+    result = engine.search(chess.Board(), simulations=200, reuse=True)
+
+    assert sum(result.visits.values()) == result.simulations == 200
+
+    def check(node):
+        assert not node.pending
+        if not node.expanded:
+            return
+        for n, w, child in zip(node.edge_n, node.edge_w, node.children):
+            assert abs(w) <= n + 1e-9
+            if child is not None and child.expanded and child.proven is None:
+                # An edge's visits are the child's own evaluation plus every
+                # visit passed further down.
+                assert n == child.visits + 1
+                assert w == pytest.approx(-(child.edge_w.sum() + child.value))
+                check(child)
+
+    check(engine._root)
+
+
+def test_tree_is_reused_only_when_the_game_follows_on(policy):
+    engine = MCTSEngine(policy)
+    board = chess.Board()
+    first = engine.search(board, simulations=200, reuse=True)
+    board.push(first.move)
+    reply = max(engine._reused_root(board).children, key=lambda c: c.visits if c else -1)
+    node = engine._reused_root(board)
+    board.push(node.moves[node.children.index(reply)])
+
+    kept = engine._reused_root(board)
+    assert kept is reply and kept.visits > 0
+
+    second = engine.search(board, simulations=50, reuse=True)
+    assert sum(second.visits.values()) == kept.visits > 50 - 1
+    assert engine._reused_root(chess.Board("8/8/8/4k3/8/4K3/4P3/8 w - - 0 1")) is None
+    assert engine._reused_root(chess.Board()) is None  # a new game
+
+
+def test_black_finds_mate_too(engine):
+    board = chess.Board("r5k1/8/8/8/8/8/5PPP/6K1 b - - 0 1")
+
+    result = engine.search(board, simulations=400)
+
+    assert result.move == chess.Move.from_uci("a8a1")
+    assert result.value == 1.0
 
 
 def test_respects_a_time_budget(policy):

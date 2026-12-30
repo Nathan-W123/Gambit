@@ -25,7 +25,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from ..encoding import build_input, unpack_planes
+from ..encoding import build_input, unpack_batch, unpack_planes
 
 _FIELDS = ("packed", "clock", "move", "value")
 
@@ -87,6 +87,19 @@ class ShardDataset(Dataset):
         s = self._cache[shard_idx]
         return s["packed"][row], int(s["clock"][row]), int(s["move"][row]), int(s["value"][row])
 
+    def batch(self, indices):
+        """A whole batch at once, which is far faster than row by row."""
+        if self.preload:
+            rows = np.asarray(indices)
+            packed, clock, move, value = (self._data[f][rows] for f in _FIELDS)
+        else:
+            packed, clock, move, value = (np.array(c) for c in zip(*(self._row(i) for i in indices)))
+        return (
+            torch.from_numpy(unpack_batch(packed, clock)),
+            torch.from_numpy(move.astype(np.int64)),
+            torch.from_numpy(value.astype(np.float32)),
+        )
+
     def __getitem__(self, i: int):
         packed, clock, move, value = self._row(i)
         x = build_input(unpack_planes(packed), clock)
@@ -97,10 +110,39 @@ class ShardDataset(Dataset):
         )
 
 
-def split_dataset(dataset: Dataset, val_fraction: float = 0.02, seed: int = 0):
-    """Deterministic train/val split."""
+class BatchLoader:
+    """Iterates a `split_dataset` part in whole batches.
+
+    `DataLoader` builds a batch by collating rows one at a time, which tops
+    out below what a GPU, or a CPU with AMX, can train on. Indexing the
+    arrays once per batch is many times faster and needs no workers.
+    """
+
+    def __init__(self, subset, batch_size: int, shuffle: bool = False, drop_last: bool = False):
+        self.source = subset.dataset
+        self.indices = np.asarray(subset.indices)
+        self.batch_size, self.shuffle, self.drop_last = batch_size, shuffle, drop_last
+
+    def __len__(self) -> int:
+        full, rest = divmod(len(self.indices), self.batch_size)
+        return full if self.drop_last or not rest else full + 1
+
+    def __iter__(self):
+        order = np.random.permutation(self.indices) if self.shuffle else self.indices
+        for i in range(len(self)):
+            yield self.source.batch(order[i * self.batch_size : (i + 1) * self.batch_size])
+
+
+def split_dataset(dataset: Dataset, val_fraction: float = 0.02):
+    """Deterministic train/val split, holding out the last positions.
+
+    Contiguous rather than random: shards store games move by move, so a
+    random split puts neighbouring positions of one game on both sides and
+    validation then rewards remembering the game.
+    """
     n_val = max(1, int(len(dataset) * val_fraction))
     n_train = len(dataset) - n_val
-    return torch.utils.data.random_split(
-        dataset, [n_train, n_val], generator=torch.Generator().manual_seed(seed)
+    return (
+        torch.utils.data.Subset(dataset, range(n_train)),
+        torch.utils.data.Subset(dataset, range(n_train, len(dataset))),
     )

@@ -155,3 +155,32 @@ def test_model_output_shapes():
     assert logits.shape == (4, POLICY_SIZE)
     assert value.shape == (4,)
     assert torch.all(value.abs() <= 1.0)
+
+
+@pytest.mark.parametrize("se_ratio", [0, 8])
+def test_checkpoint_round_trips_with_and_without_squeeze_excitation(tmp_path, se_ratio):
+    from chessml.model import load_checkpoint, save_checkpoint
+
+    model = ChessNet(ModelConfig(blocks=2, channels=32, se_ratio=se_ratio)).eval()
+    save_checkpoint(tmp_path / "m.pt", model)
+    loaded, _ = load_checkpoint(tmp_path / "m.pt")
+    x = torch.rand(2, 18, 8, 8)
+    assert torch.equal(model(x)[0], loaded(x)[0])
+
+
+def test_checkpoints_from_before_se_ratio_still_load(tmp_path):
+    from chessml.model import load_checkpoint
+
+    model = ChessNet(ModelConfig(blocks=2, channels=32))
+    config = {k: v for k, v in model.config.to_dict().items() if k != "se_ratio"}
+    torch.save({"config": config, "state_dict": model.state_dict()}, tmp_path / "old.pt")
+    loaded, _ = load_checkpoint(tmp_path / "old.pt")
+    assert loaded.config.se_ratio == 0
+
+
+def test_split_holds_out_a_contiguous_tail():
+    """Neighbouring positions come from one game; interleaving them leaks."""
+    from chessml.data.dataset import split_dataset
+
+    train_set, val_set = split_dataset(list(range(100)), 0.1)
+    assert list(train_set) == list(range(90)) and list(val_set) == list(range(90, 100))

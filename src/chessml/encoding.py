@@ -147,34 +147,66 @@ def index_to_move(
     return uncanonical_move(chess.Move(from_sq, to_sq, promotion=promotion), turn)
 
 
+def _build_index_table() -> list[list[int]]:
+    """[from][to] -> policy index for every move but an underpromotion."""
+    table = [[-1] * 64 for _ in range(64)]
+    for from_sq in range(64):
+        for to_sq in range(64):
+            if from_sq == to_sq:
+                continue
+            try:
+                table[from_sq][to_sq] = move_to_index(chess.Move(from_sq, to_sq))
+            except ValueError:
+                pass  # not reachable by any piece
+    return table
+
+
+_INDEX_TABLE = _build_index_table()
+
+
 def legal_move_indices(board: chess.Board) -> tuple[list[chess.Move], np.ndarray]:
-    """Return the legal moves and their policy indices, in matching order."""
+    """Return the legal moves and their policy indices, in matching order.
+
+    Runs once per search node, hence the table rather than `move_to_index`.
+    """
     moves = list(board.legal_moves)
-    idx = np.fromiter(
-        (move_to_index(m, board.turn) for m in moves), dtype=np.int64, count=len(moves)
-    )
-    return moves, idx
+    flip = 0 if board.turn == chess.WHITE else 56  # XOR 56 mirrors the rank
+    idx = [
+        _INDEX_TABLE[m.from_square ^ flip][m.to_square ^ flip]
+        if m.promotion is None or m.promotion == chess.QUEEN
+        else move_to_index(m, board.turn)
+        for m in moves
+    ]
+    return moves, np.array(idx, dtype=np.int64)
 
 
 def encode_planes(board: chess.Board) -> np.ndarray:
-    """Encode `board` as the 17 binary planes, shape (17, 8, 8), dtype bool."""
-    b = canonical_board(board)
+    """Encode `board` as the 17 binary planes, shape (17, 8, 8), dtype bool.
+
+    Built from the bitboards directly: this runs once per evaluated
+    position, and mirroring a whole board for Black costs more than the rest
+    of the encoding put together.
+    """
+    us, them = board.occupied_co[board.turn], board.occupied_co[not board.turn]
+    kinds = (board.pawns, board.knights, board.bishops, board.rooks, board.queens, board.kings)
+    masks = [k & us for k in kinds] + [k & them for k in kinds]
+    # Bit n is square n, i.e. rank * 8 + file, so little-endian bytes are ranks.
+    bits = np.unpackbits(np.array(masks, dtype="<u8").view(np.uint8), bitorder="little")
+
     planes = np.zeros((N_BINARY_PLANES, 8, 8), dtype=bool)
+    white = board.turn == chess.WHITE
+    pieces = bits.reshape(12, 8, 8)
+    planes[:12] = pieces if white else pieces[:, ::-1]
 
-    for colour_offset, colour in ((0, chess.WHITE), (6, chess.BLACK)):
-        for p_idx, piece in enumerate(_PIECE_ORDER):
-            for sq in b.pieces(piece, colour):
-                planes[colour_offset + p_idx, chess.square_rank(sq), chess.square_file(sq)] = True
+    ours = (chess.BB_H1, chess.BB_A1)
+    theirs = (chess.BB_H8, chess.BB_A8)
+    for i, corner in enumerate(ours + theirs if white else theirs + ours):
+        if board.castling_rights & corner:
+            planes[12 + i] = True
 
-    for i, (colour, side) in enumerate(
-        ((chess.WHITE, chess.BB_H1), (chess.WHITE, chess.BB_A1),
-         (chess.BLACK, chess.BB_H8), (chess.BLACK, chess.BB_A8))
-    ):
-        if b.castling_rights & side:
-            planes[12 + i, :, :] = True
-
-    if b.ep_square is not None:
-        planes[16, chess.square_rank(b.ep_square), chess.square_file(b.ep_square)] = True
+    if board.ep_square is not None:
+        square = board.ep_square if white else chess.square_mirror(board.ep_square)
+        planes[16, chess.square_rank(square), chess.square_file(square)] = True
 
     return planes
 
@@ -188,6 +220,16 @@ def unpack_planes(packed: np.ndarray) -> np.ndarray:
     """Inverse of `pack_planes`."""
     bits = np.unpackbits(packed, count=N_BINARY_PLANES * 64)
     return bits.reshape(N_BINARY_PLANES, 8, 8).astype(np.float32)
+
+
+def unpack_batch(packed: np.ndarray, clock: np.ndarray) -> np.ndarray:
+    """Network inputs, (B, 18, 8, 8) float32, from B packed positions."""
+    n = len(packed)
+    out = np.empty((n, INPUT_PLANES, 8, 8), dtype=np.float32)
+    bits = np.unpackbits(packed, axis=1, count=N_BINARY_PLANES * 64)
+    out[:, :N_BINARY_PLANES] = bits.reshape(n, N_BINARY_PLANES, 8, 8)
+    out[:, N_BINARY_PLANES] = np.minimum(clock, 100).astype(np.float32)[:, None, None] / 100.0
+    return out
 
 
 def build_input(planes: np.ndarray, halfmove_clock: int) -> np.ndarray:

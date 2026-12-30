@@ -26,8 +26,7 @@ from pathlib import Path
 import chess
 import requests
 
-from ..base import NetEngine, budget_ms, load_engine
-from ..search import SearchEngine
+from ..base import NetEngine, budget_ms, build_player, load_engine
 
 BASE_URL = "https://lichess.org"
 STANDARD_VARIANTS = {"standard", "fromPosition"}
@@ -420,7 +419,7 @@ class BotRunner:
 
                 # A search engine can use the clock allowance; the raw
                 # policy engine ignores it and answers instantly.
-                if isinstance(self.engine, SearchEngine):
+                if getattr(self.engine, "timed", False):
                     choice = self.engine.choose(live, budget_ms=allowance)
                 else:
                     choice = self.engine.choose(live)
@@ -460,6 +459,8 @@ def main(argv=None) -> int:
     p.add_argument("--no-search", dest="search", action="store_false",
                    help="play the raw policy move with no lookahead")
     p.set_defaults(search=True)
+    p.add_argument("--mcts", action="store_true",
+                   help="search with batched MCTS instead of alpha-beta")
     p.add_argument("--seek", action="store_true",
                    help="challenge online bots instead of only waiting to be challenged")
     p.add_argument("--seek-band", type=int, default=250,
@@ -494,7 +495,9 @@ def main(argv=None) -> int:
 
     engine = load_engine(a.checkpoint, device=a.device, temperature=a.temperature)
     if a.search:
-        engine = SearchEngine(engine)
+        engine = build_player(engine, "mcts" if a.mcts else "alphabeta")
+        if a.mcts and a.max_games > 1:
+            p.error("--mcts keeps one search tree, so it plays one game at a time")
     allowed = {u.strip() for u in a.only_from.split(",") if u.strip()} or None
     runner = BotRunner(
         client,

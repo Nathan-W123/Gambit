@@ -22,14 +22,37 @@ class ModelConfig:
     blocks: int = 6
     channels: int = 128
     value_hidden: int = 128
+    # Squeeze-excitation reduction ratio; 0 leaves the blocks plain, which is
+    # what checkpoints written before this field existed contain.
+    se_ratio: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
-class ResidualBlock(nn.Module):
-    def __init__(self, channels: int):
+class SqueezeExcite(nn.Module):
+    """Rescale and shift each channel from a whole-board summary.
+
+    A 3x3 conv sees one square further per layer, so a small tower is slow
+    to relate opposite corners. This gives every block a global view for
+    very little compute. Scale *and* bias, as in Leela.
+    """
+
+    def __init__(self, channels: int, ratio: int):
         super().__init__()
+        self.down = nn.Linear(channels, channels // ratio)
+        self.up = nn.Linear(channels // ratio, 2 * channels)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        summary = self.up(F.relu(self.down(x.mean(dim=(2, 3)))))
+        scale, bias = summary[:, :, None, None].chunk(2, dim=1)
+        return x * torch.sigmoid(scale) + bias
+
+
+class ResidualBlock(nn.Module):
+    def __init__(self, channels: int, se_ratio: int = 0):
+        super().__init__()
+        self.se = SqueezeExcite(channels, se_ratio) if se_ratio else None
         self.conv1 = nn.Conv2d(channels, channels, 3, padding=1, bias=False)
         self.bn1 = nn.BatchNorm2d(channels)
         self.conv2 = nn.Conv2d(channels, channels, 3, padding=1, bias=False)
@@ -38,6 +61,8 @@ class ResidualBlock(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = F.relu(self.bn1(self.conv1(x)))
         out = self.bn2(self.conv2(out))
+        if self.se is not None:
+            out = self.se(out)
         return F.relu(x + out)
 
 
@@ -59,7 +84,7 @@ class ChessNet(nn.Module):
             nn.BatchNorm2d(c),
             nn.ReLU(inplace=True),
         )
-        self.tower = nn.Sequential(*[ResidualBlock(c) for _ in range(self.config.blocks)])
+        self.tower = nn.Sequential(*[ResidualBlock(c, self.config.se_ratio) for _ in range(self.config.blocks)])
 
         # The 73x8x8 output flattens to exactly the 4672 policy logits, because
         # chessml.encoding indexes moves plane-major. No dense layer needed --

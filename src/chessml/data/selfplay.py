@@ -20,20 +20,21 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from ..encoding import build_input, unpack_planes
+from ..encoding import unpack_batch
 
 _FIELDS = ("packed", "clock", "policy_idx", "policy_prob", "value")
 
 
 def selfplay_paths(shard_dir: Path | str) -> list[Path]:
-    paths = sorted(Path(shard_dir).glob("selfplay_*.npz"))
+    """Every shard with a soft policy target: self-play or engine-evaluated."""
+    paths = [p for kind in ("selfplay", "eval") for p in sorted(Path(shard_dir).glob(f"{kind}_*.npz"))]
     if not paths:
-        raise FileNotFoundError(f"no selfplay_*.npz files in {shard_dir}")
+        raise FileNotFoundError(f"no selfplay_*.npz or eval_*.npz files in {shard_dir}")
     return paths
 
 
 def is_selfplay_dir(shard_dir: Path | str) -> bool:
-    return bool(sorted(Path(shard_dir).glob("selfplay_*.npz")))
+    return any(any(Path(shard_dir).glob(f"{kind}_*.npz")) for kind in ("selfplay", "eval"))
 
 
 class SelfPlayDataset(Dataset):
@@ -46,20 +47,33 @@ class SelfPlayDataset(Dataset):
             with np.load(path) as blob:
                 for field in _FIELDS:
                     chunks[field].append(blob[field])
-        self._data = {f: np.concatenate(chunks[f]) for f in _FIELDS}
+        for field in ("policy_idx", "policy_prob"):
+            # Self-play and evaluation shards keep different numbers of moves.
+            width = max(c.shape[1] for c in chunks[field])
+            chunks[field] = [
+                np.pad(c, ((0, 0), (0, width - c.shape[1]))) if c.shape[1] < width else c
+                for c in chunks[field]
+            ]
+        self._data = {f: np.concatenate(chunks.pop(f)) for f in _FIELDS}
         self._n = self._data["clock"].shape[0]
 
     def __len__(self) -> int:
         return self._n
 
     def __getitem__(self, i: int):
+        return tuple(t[0] for t in self.batch([i]))
+
+    def batch(self, indices):
+        """A whole batch at once; see `chessml.data.dataset.BatchLoader`."""
+        rows = np.asarray(indices)
         d = self._data
-        x = build_input(unpack_planes(d["packed"][i]), int(d["clock"][i]))
+        prob = d["policy_prob"][rows].astype(np.float32)
+        prob /= np.maximum(prob.sum(axis=1, keepdims=True), 1e-9)  # shards may hold float16
         return (
-            torch.from_numpy(x),
-            torch.from_numpy(d["policy_idx"][i].astype(np.int64)),
-            torch.from_numpy(d["policy_prob"][i].astype(np.float32)),
-            torch.tensor(float(d["value"][i]), dtype=torch.float32),
+            torch.from_numpy(unpack_batch(d["packed"][rows], d["clock"][rows])),
+            torch.from_numpy(d["policy_idx"][rows].astype(np.int64)),
+            torch.from_numpy(prob),
+            torch.from_numpy(d["value"][rows].astype(np.float32)),
         )
 
 

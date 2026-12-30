@@ -33,6 +33,8 @@ class NetEngine:
     from an undertrained net.
     """
 
+    timed = False  # `choose` answers instantly and takes no budget_ms
+
     def __init__(self, temperature: float = 0.0):
         self.temperature = temperature
 
@@ -108,6 +110,21 @@ def load_engine(path, device: str = "cpu", **kwargs) -> NetEngine:
     from .engine import PolicyEngine
 
     return PolicyEngine.from_checkpoint(path, device=device, **kwargs)
+
+
+def build_player(net: NetEngine, kind: str):
+    """Wrap a net in the requested move selection."""
+    if kind == "mcts":
+        from .mcts import MCTSEngine
+
+        return MCTSEngine(net)
+    if kind == "alphabeta":
+        from .search import SearchEngine
+
+        return SearchEngine(net)
+    if kind == "policy":
+        return net
+    raise ValueError(f"unknown player kind {kind!r}")
 
 
 def budget_ms(remaining_ms: int, increment_ms: int, ply: int, reserve_ms: int = 300) -> float:
