@@ -5,6 +5,46 @@ on human games, playing over the Lichess Bot API.
 
 The goal is to play it myself at bullet time controls.
 
+## Strongest setup
+
+A 6x96 squeeze-excitation net trained on 23.5M of Lichess's published
+Stockfish evaluations, played with MCTS, int8 inference and endgame tables.
+At 600 ms a move on one core (Xeon with AMX, 2.1 GHz) it scored
+**+53 =27 -24 (63.9%) over 104 games against Stockfish 16 limited to
+`UCI_Elo` 2400**: +100 Elo, 95% interval +43 to +162. That scale is
+Stockfish's own and only approximate at this speed; it is not a FIDE or
+Lichess rating, and this net has not yet played on Lichess.
+
+```bash
+python -m chessml.data.evals https://database.lichess.org/lichess_db_eval.jsonl.zst \
+    data/evals --max-positions 24000000
+python -m chessml.train data/evals --out-dir checkpoints/v1 --epochs 1 \
+    --batch-size 1024 --blocks 6 --channels 96 --se-ratio 8
+python tools/export_onnx.py checkpoints/v1/latest.pt --check
+python tools/quantize_onnx.py checkpoints/v1/latest.onnx data/evals
+
+python -m chessml.match checkpoints/v1/latest.int8.onnx --a mcts \
+    --a-syzygy data/syzygy --b stockfish:2400 --games 100 --threads 1
+python -m chessml.bot.lichess play checkpoints/v1/latest.int8.onnx --mcts \
+    --syzygy data/syzygy --seek
+```
+
+What the pieces were worth, each measured on a small pilot net with
+everything else equal:
+
+| change | result | Elo (95% interval) |
+| --- | --- | --- |
+| MCTS instead of alpha-beta, 200 ms | +38 =0 -2 | +512 (+350 to +1079) |
+| int8 instead of fp32, 100 ms | +46 =10 -8 | +237 (+156 to +351) |
+
+The better labels, the larger dataset and the endgame tables have not been
+measured on their own. `--syzygy` needs the 3-4-5 piece `.rtbw` and `.rtbz`
+files (939 MB, from <https://tablebase.lichess.ovh/tables/standard/>).
+`tools/build_book.py` makes an opening book for `--book`; none was used here.
+
+The sections below describe the earlier alpha-beta setup and the net trained
+on human games, which remain the defaults.
+
 ## How it works
 
 Three pieces, matching the original plan:
