@@ -27,6 +27,7 @@ import chess
 import requests
 
 from ..base import NetEngine, budget_ms, build_player, load_engine
+from ..book import with_book
 
 BASE_URL = "https://lichess.org"
 STANDARD_VARIANTS = {"standard", "fromPosition"}
@@ -461,6 +462,10 @@ def main(argv=None) -> int:
     p.set_defaults(search=True)
     p.add_argument("--mcts", action="store_true",
                    help="search with batched MCTS instead of alpha-beta")
+    p.add_argument("--book", type=Path, metavar="PATH", help="polyglot opening book (.bin)")
+    p.add_argument("--book-best", action="store_true",
+                   help="always play the top book move, not a weighted random one")
+    p.add_argument("--syzygy", type=Path, metavar="DIR", help="syzygy endgame tablebases")
     p.add_argument("--seek", action="store_true",
                    help="challenge online bots instead of only waiting to be challenged")
     p.add_argument("--seek-band", type=int, default=250,
@@ -498,6 +503,7 @@ def main(argv=None) -> int:
         engine = build_player(engine, "mcts" if a.mcts else "alphabeta")
         if a.mcts and a.max_games > 1:
             p.error("--mcts keeps one search tree, so it plays one game at a time")
+    engine = with_book(engine, a.book, a.syzygy, a.book_best)
     allowed = {u.strip() for u in a.only_from.split(",") if u.strip()} or None
     runner = BotRunner(
         client,

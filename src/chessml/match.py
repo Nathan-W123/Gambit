@@ -40,6 +40,7 @@ import chess.engine
 import numpy as np
 
 from .base import MoveChoice, build_player, load_engine
+from .book import with_book
 from .perf import disable_power_throttling
 
 # Long enough that a stuck game cannot run forever, generous enough that a
@@ -217,6 +218,13 @@ def main(argv=None) -> int:
     p.add_argument("--a-set", type=parse_settings, default={}, metavar="NAME=VALUE,...",
                    help="MCTSConfig overrides for side A, e.g. c_puct=2.0,batch_size=16")
     p.add_argument("--b-set", type=parse_settings, default={}, metavar="NAME=VALUE,...")
+    p.add_argument("--a-book", type=Path, metavar="PATH",
+                   help="polyglot opening book for side A only (sampled openings soon leave "
+                        "it, so lower --opening-plies to measure one)")
+    p.add_argument("--a-book-best", action="store_true",
+                   help="side A always plays the top book move, not a weighted random one")
+    p.add_argument("--a-syzygy", type=Path, metavar="DIR",
+                   help="syzygy endgame tablebases for side A only")
     p.add_argument("--stockfish", default=shutil.which("stockfish") or "/usr/games/stockfish")
     p.add_argument("--games", type=int, default=20)
     p.add_argument("--budget-ms", type=float, default=600.0,
@@ -236,6 +244,7 @@ def main(argv=None) -> int:
         return load_engine(path, device=a.device, temperature=0.0, **extra)
 
     side_a = build_player(net(a.checkpoint), a.a, a.a_set)
+    side_a = with_book(side_a, a.a_book, a.a_syzygy, a.a_book_best, random.Random(a.seed))
     if a.b.startswith("stockfish:"):
         side_b = UciPlayer(a.stockfish, int(a.b.split(":")[1]))
     else:
