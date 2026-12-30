@@ -9,13 +9,18 @@ training target, and the budget is respected.
 
 from __future__ import annotations
 
+import random
+import zlib
+
 import chess
 import numpy as np
 import pytest
 import torch
 
+from chessml.base import NetEngine
+from chessml.encoding import position_key
 from chessml.engine import PolicyEngine
-from chessml.mcts import MCTSConfig, MCTSEngine, terminal_value
+from chessml.mcts import EvalCache, MCTSConfig, MCTSEngine, Node, _history, _repeats, terminal_value
 from chessml.model import ChessNet, ModelConfig
 
 SMALL = ModelConfig(blocks=2, channels=32)
@@ -282,3 +287,112 @@ def test_plays_a_complete_legal_game(policy):
         board.push(move)
 
     assert board.move_stack
+
+
+class HashNet(NetEngine):
+    """Instant, and a pure function of the encoded position."""
+
+    def __init__(self):
+        super().__init__()
+        rng = np.random.default_rng(0)
+        self.logits = rng.normal(size=(64, 4672)).astype(np.float32)
+        self.seen = 0
+
+    def _forward(self, inputs):
+        self.seen += len(inputs)
+        hashes = [zlib.crc32(x.tobytes()) for x in inputs]
+        values = np.array([(h >> 8) % 1000 / 1000 - 0.5 for h in hashes], dtype=np.float32)
+        return self.logits[[h % 64 for h in hashes]], values
+
+
+CACHE_FENS = [
+    chess.STARTING_FEN,
+    "8/8/8/4k3/8/4K3/4P3/8 w - - 0 1",
+    "6k1/5pp1/8/q7/8/8/5PPP/4R1K1 w - - 0 1",
+    "4k3/8/4K3/4R3/8/8/8/8 w - - 90 80",
+    "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+]
+
+
+@pytest.mark.parametrize("batch_size", [1, 8])
+def test_the_cache_saves_net_calls_without_changing_the_search(batch_size):
+    nets = [HashNet(), HashNet()]
+    plain, cached = [
+        MCTSEngine(net, MCTSConfig(batch_size=batch_size, cache_size=size))
+        for net, size in zip(nets, (0, 20_000))
+    ]
+    for fen in CACHE_FENS * 2:
+        a = plain.search(chess.Board(fen), simulations=300)
+        b = cached.search(chess.Board(fen), simulations=300)
+        assert (a.move, a.visits, a.value, a.simulations) == (b.move, b.visits, b.value, b.simulations)
+    # The second pass over the same positions costs nothing at all.
+    assert nets[1].seen <= nets[0].seen / 2
+
+
+def test_the_cache_is_bounded_and_keeps_what_is_used():
+    cache = EvalCache(10)
+    for i in range(100):
+        cache.put(i, (i,))
+        assert cache.get(0) == (0,)
+        assert len(cache.young) + len(cache.old) <= 10
+    assert cache.get(50) is None
+
+
+def test_the_cache_does_not_outlive_its_net():
+    engine = MCTSEngine(HashNet())
+    engine.search(chess.Board(), simulations=50)
+    engine.policy = HashNet()
+
+    engine.search(chess.Board(), simulations=50)
+
+    assert engine.policy.seen > 0
+
+
+def test_selection_follows_the_puct_formula():
+    """`_select` keeps running sums and skips most unvisited edges; compare
+    it with the formula written out in full."""
+    engine = MCTSEngine(HashNet(), MCTSConfig(batch_size=4))
+    engine.search(chess.Board(), simulations=600, reuse=True)
+
+    def check(node):
+        if node.n is None:
+            return 0
+        n, w, total = node.edge_n, node.edge_w, node.edge_n.sum()
+        fpu = (w.sum() + node.value) / (total + 1) - 0.3 * np.sqrt(node.prior[n > 0].sum())
+        q = np.where(n > 0, w / np.maximum(n, 1), fpu)
+        score = q + 1.5 * node.prior * np.sqrt(max(total, 1)) / (1 + n)
+        assert node.total == total
+        assert engine._select(node) == score.argmax()
+        return 1 + sum(check(c) for c in node.children if c is not None)
+
+    assert check(engine._root) > 100
+
+
+def test_repetitions_match_python_chess():
+    """Shuffling pieces, so that lines repeat both themselves and the game
+    before them."""
+    rng = random.Random(2)
+    repeated = 0
+    for fen in ["4k2r/8/8/8/8/8/8/R3K3 w Qk - 0 1", "4k3/8/8/8/3pP3/8/8/4K3 b - e3 0 1"] * 60:
+        board = chess.Board(fen)
+        split, path = rng.randrange(6), []
+        for ply in range(14):
+            if ply == split:
+                history = _history(board)
+            if ply >= split:
+                key = position_key(board)
+                expected = board.is_repetition(2)
+                if path:
+                    assert _repeats(key, path, history) == expected, board.move_stack
+                repeated += expected
+                node = Node()
+                node.key, node.moves = key, list(board.legal_moves)
+                path.append((node, 0))
+            quiet = [m for m in board.legal_moves if board.piece_type_at(m.from_square) != chess.PAWN]
+            back = [m for m in quiet if len(board.move_stack) > 1
+                    and (m.to_square, m.from_square)
+                    == (board.move_stack[-2].from_square, board.move_stack[-2].to_square)]
+            if not quiet:
+                break
+            board.push(rng.choice(back if back and rng.random() < 0.7 else quiet))
+    assert repeated > 50

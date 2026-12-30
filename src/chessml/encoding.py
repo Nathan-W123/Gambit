@@ -25,6 +25,8 @@ head can emit logits straight from a 1x1 conv with no dense layer in between.
 
 from __future__ import annotations
 
+import struct
+
 import chess
 import numpy as np
 
@@ -164,20 +166,217 @@ def _build_index_table() -> list[list[int]]:
 _INDEX_TABLE = _build_index_table()
 
 
-def legal_move_indices(board: chess.Board) -> tuple[list[chess.Move], np.ndarray]:
-    """Return the legal moves and their policy indices, in matching order.
+# Shared move objects, so generating a position's moves allocates none.
+_QUIET = [[chess.Move(f, t) for t in range(64)] for f in range(64)]
+_PROMOTIONS = (chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT)  # python-chess's order
 
-    Runs once per search node, hence the table rather than `move_to_index`.
-    """
-    moves = list(board.legal_moves)
-    flip = 0 if board.turn == chess.WHITE else 56  # XOR 56 mirrors the rank
-    idx = [
+
+def _indexed(moves: list[chess.Move], turn: chess.Color) -> tuple[list[chess.Move], list[int]]:
+    flip = 0 if turn == chess.WHITE else 56  # XOR 56 mirrors the rank
+    return moves, [
         _INDEX_TABLE[m.from_square ^ flip][m.to_square ^ flip]
         if m.promotion is None or m.promotion == chess.QUEEN
-        else move_to_index(m, board.turn)
+        else move_to_index(m, turn)
         for m in moves
     ]
-    return moves, np.array(idx, dtype=np.int64)
+
+
+# (from, to, mover's colour) -> the four promotions and their indices.
+_PROMOTION_TABLE = {
+    (f, t, turn): _indexed([chess.Move(f, t, piece) for piece in _PROMOTIONS], turn)
+    for turn, start, step in ((chess.WHITE, 48, 8), (chess.BLACK, 8, -8))
+    for f in range(start, start + 8)
+    for t in range(f + step - 1, f + step + 2)
+    if abs(chess.square_file(f) - chess.square_file(t)) <= 1
+}
+
+
+def legal_moves_and_indices(board: chess.Board) -> tuple[list[chess.Move], list[int]]:
+    """`board.legal_moves` and their policy indices, in python-chess's order.
+
+    Runs once per search node. Working square sets out directly and reading
+    moves and indices from tables costs a fraction of what a generator that
+    builds each move does. The awkward cases (in check, en passant on offer,
+    variants, odd king counts) are rare, and go to python-chess.
+    """
+    turn = board.turn
+    ours, theirs = board.occupied_co[turn], board.occupied_co[not turn]
+    occupied, all_pawns, ep = board.occupied, board.pawns, board.ep_square
+    pawns, kings = all_pawns & ours, board.kings & ours
+    knights = board.knights & theirs
+    straight = (board.rooks | board.queens) & theirs
+    diagonal = (board.bishops | board.queens) & theirs
+
+    simple = (
+        type(board) is chess.Board
+        and kings
+        and not kings & (kings - 1)
+        and not (ep is not None and chess.BB_PAWN_ATTACKS[not turn][ep] & pawns)
+    )
+    pinned = 0
+    if simple:
+        king = kings.bit_length() - 1
+        # Entry 0 of an attack table is an empty line: every slider that
+        # would hit the king if nothing stood between.
+        snipers = (
+            (chess.BB_RANK_ATTACKS[king][0] | chess.BB_FILE_ATTACKS[king][0]) & straight
+            | chess.BB_DIAG_ATTACKS[king][0] & diagonal
+        )
+        checked = chess.BB_KNIGHT_ATTACKS[king] & knights or (
+            chess.BB_PAWN_ATTACKS[turn][king] & all_pawns & theirs
+        )
+        while snipers and not checked:
+            sniper = snipers.bit_length() - 1
+            snipers ^= 1 << sniper
+            between = chess.between(king, sniper) & occupied
+            if not between:
+                checked = True
+            elif not between & (between - 1):
+                pinned |= between
+        pinned &= ours
+        simple = not checked
+    if not simple:
+        return _indexed(list(board.legal_moves), turn)
+
+    flip = 0 if turn == chess.WHITE else 56
+    moves: list[chess.Move] = []
+    indices: list[int] = []
+
+    pieces = ours & ~pawns
+    while pieces:
+        square = pieces.bit_length() - 1
+        bit = 1 << square
+        pieces ^= bit
+        targets = board.attacks_mask(square) & ~ours
+        if bit == kings:
+            safe = 0
+            while targets:
+                to = targets.bit_length() - 1
+                targets ^= 1 << to
+                if not (
+                    chess.BB_KNIGHT_ATTACKS[to] & knights
+                    or chess.BB_PAWN_ATTACKS[turn][to] & all_pawns & theirs
+                    or chess.BB_KING_ATTACKS[to] & board.kings & theirs
+                    or chess.BB_DIAG_ATTACKS[to][0] & diagonal
+                    and chess.BB_DIAG_ATTACKS[to][chess.BB_DIAG_MASKS[to] & occupied] & diagonal
+                    or chess.BB_RANK_ATTACKS[to][0] & straight
+                    and chess.BB_RANK_ATTACKS[to][chess.BB_RANK_MASKS[to] & occupied] & straight
+                    or chess.BB_FILE_ATTACKS[to][0] & straight
+                    and chess.BB_FILE_ATTACKS[to][chess.BB_FILE_MASKS[to] & occupied] & straight
+                ):
+                    safe |= 1 << to
+            targets = safe
+        elif bit & pinned:
+            targets &= chess.ray(king, square)
+        row, index_row = _QUIET[square], _INDEX_TABLE[square ^ flip]
+        while targets:
+            to = targets.bit_length() - 1
+            targets ^= 1 << to
+            moves.append(row[to])
+            indices.append(index_row[to ^ flip])
+
+    if board.castling_rights & ours:
+        for move in board.generate_castling_moves():
+            moves.append(move)
+            indices.append(_INDEX_TABLE[move.from_square ^ flip][move.to_square ^ flip])
+
+    if not pawns:
+        return moves, indices
+
+    # Captures, then single steps, then double steps.
+    attacks = chess.BB_PAWN_ATTACKS[turn]
+    if turn == chess.WHITE:
+        capturers = pawns & (chess.shift_down_left(theirs) | chess.shift_down_right(theirs))
+    else:
+        capturers = pawns & (chess.shift_up_left(theirs) | chess.shift_up_right(theirs))
+    steps = []
+    while capturers:
+        square = capturers.bit_length() - 1
+        bit = 1 << square
+        capturers ^= bit
+        targets = attacks[square] & theirs
+        if bit & pinned:
+            targets &= chess.ray(king, square)
+        while targets:
+            to = targets.bit_length() - 1
+            targets ^= 1 << to
+            steps.append((square, to))
+
+    if pinned:  # a pinned pawn can only advance along the king's own file
+        pawns &= ~pinned | chess.BB_FILES[king & 7]
+    if turn == chess.WHITE:
+        back = -8
+        single = pawns << 8 & ~occupied
+        double = single << 8 & ~occupied & chess.BB_RANK_4
+    else:
+        back = 8
+        single = pawns >> 8 & ~occupied
+        double = single >> 8 & ~occupied & chess.BB_RANK_5
+    while single:
+        to = single.bit_length() - 1
+        single ^= 1 << to
+        steps.append((to + back, to))
+    while double:
+        to = double.bit_length() - 1
+        double ^= 1 << to
+        steps.append((to + 2 * back, to))
+
+    for square, to in steps:
+        if 8 <= to < 56:
+            moves.append(_QUIET[square][to])
+            indices.append(_INDEX_TABLE[square ^ flip][to ^ flip])
+        else:
+            promotions, promotion_indices = _PROMOTION_TABLE[square, to, turn]
+            moves += promotions
+            indices += promotion_indices
+    return moves, indices
+
+
+def legal_move_indices(board: chess.Board) -> tuple[list[chess.Move], np.ndarray]:
+    """Return the legal moves and their policy indices, in matching order."""
+    moves, indices = legal_moves_and_indices(board)
+    return moves, np.array(indices, dtype=np.int64)
+
+
+def position_key(board: chess.Board) -> tuple:
+    """Everything the network and the move generator see, hashable:
+    (pieces and castling and turn, en passant square, clock, chess960)."""
+    white, black = board.occupied_co[chess.WHITE], board.occupied_co[chess.BLACK]
+    placement = (
+        board.pawns, board.knights, board.bishops, board.rooks, board.queens, board.kings,
+        white, black, board.castling_rights, board.turn,
+    )  # fmt: skip
+    return placement, board.ep_square, board.halfmove_clock, board.chess960
+
+
+_PACK_WHITE = struct.Struct("<17Q").pack
+# Reversing a bitboard's bytes flips its ranks, which is Black's mirror.
+_PACK_BLACK = struct.Struct(">17Q").pack
+
+
+def encode_keys(keys: list[tuple]) -> np.ndarray:
+    """`encode_position` for a whole batch of `position_key`s at once,
+    shape (B, 18, 8, 8)."""
+    rows, clocks = [], []
+    for (p, n, b, r, q, k, white, black, castling, turn), ep, clock, _ in keys:
+        if turn:
+            pack, us, them = _PACK_WHITE, white, black
+            rights = (chess.BB_H1, chess.BB_A1, chess.BB_H8, chess.BB_A8)
+        else:
+            pack, us, them = _PACK_BLACK, black, white
+            rights = (chess.BB_H8, chess.BB_A8, chess.BB_H1, chess.BB_A1)
+        k_us, q_us, k_them, q_them = [chess.BB_ALL if castling & c else 0 for c in rights]
+        rows.append(pack(
+            p & us, n & us, b & us, r & us, q & us, k & us,
+            p & them, n & them, b & them, r & them, q & them, k & them,
+            k_us, q_us, k_them, q_them, 0 if ep is None else 1 << ep,
+        ))  # fmt: skip
+        clocks.append(min(clock, 100) / 100.0)
+    bits = np.unpackbits(np.frombuffer(b"".join(rows), dtype=np.uint8), bitorder="little")
+    out = np.empty((len(keys), INPUT_PLANES, 8, 8), dtype=np.float32)
+    out[:, :N_BINARY_PLANES] = bits.reshape(-1, N_BINARY_PLANES, 8, 8)
+    out[:, N_BINARY_PLANES] = np.array(clocks, dtype=np.float32)[:, None, None]
+    return out
 
 
 def encode_planes(board: chess.Board) -> np.ndarray:
